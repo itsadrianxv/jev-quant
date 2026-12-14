@@ -1,5 +1,6 @@
 #pragma once
 #include "ctp_event.h"
+#include "common/macros.h"
 #include "common/types.h"
 #include <cstring>
 #include <stdexcept>
@@ -25,6 +26,18 @@ template<std::size_t N> void put(char (&out)[N], const std::string& value) {
     std::memcpy(out,value.c_str(),value.size()+1);
 }
 
-Common::Price price(double value);
-double decimal(Common::Price value);
+inline Common::Price price(double value) noexcept {
+    constexpr double kScale = 100000000.0;
+    constexpr double kMaxValidPrice = static_cast<double>(Common::Price_INVALID) / kScale;
+    // Bitwise '&' collapses the two range checks into one branch while rejecting
+    // NaN, +/-inf, <= 0, and >= kMaxValidPrice without calling libm isfinite/lround.
+    if (UNLIKELY(!((value > 0.0) & (value < kMaxValidPrice)))) {
+        return Common::Price_INVALID;
+    }
+    return static_cast<Common::Price>(value * kScale + 0.5);
+}
+
+inline double decimal(Common::Price value) noexcept {
+    return static_cast<double>(value) / 100000000.0;
+}
 }  // namespace Trading::Ctp

@@ -2,6 +2,7 @@
 #include <functional>
 #include <memory>
 #include "ctp_event.h"
+#include "ctp_mapping.h"
 #include "simnow_config.h"
 #include "common/time_utils.h"
 
@@ -9,8 +10,12 @@ namespace Trading::Ctp {
 // Internal SDK seam: fake transports drive the same event queues in offline tests.
 class Transport {
   public:
-    using Sink = std::function<void(Event)>;
+    using Sink = std::function<void(const Event&)>;
+    using DepthSink = std::function<void(const CThostFtdcDepthMarketDataField&,
+                                         const Common::PerformanceTrace&)>;
     virtual ~Transport() = default;
+    // Optional zero-variant depth callback fast path for Native transport.
+    virtual void setDepthSink(DepthSink) {}
     // One sink per CTP producer thread: the trader API and the market API each
     // deliver every callback from their own single internal thread. The
     // adapter backs each sink with its own SPSC queue, so a sink must never be
@@ -32,6 +37,4 @@ class Transport {
     }
 };
 std::unique_ptr<Transport> makeTransport();
-Common::Price price(double);
-double decimal(Common::Price);
 }

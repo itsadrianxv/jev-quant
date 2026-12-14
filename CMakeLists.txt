@@ -6,6 +6,16 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
+# Enable Link-Time Optimization for optimized builds (Release / RelWithDebInfo)
+# so cross-TU hot-path calls inline cleanly across libjev_trading_core.a without
+# slowing down Debug compilation.
+include(CheckIPOSupported)
+check_ipo_supported(RESULT JEV_IPO_SUPPORTED OUTPUT JEV_IPO_ERROR)
+if(JEV_IPO_SUPPORTED)
+    set(CMAKE_INTERPROCEDURAL_OPTIMIZATION_RELEASE ON)
+    set(CMAKE_INTERPROCEDURAL_OPTIMIZATION_RELWITHDEBINFO ON)
+endif()
+
 add_library(jev_common INTERFACE)
 target_include_directories(jev_common INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}/src")
 

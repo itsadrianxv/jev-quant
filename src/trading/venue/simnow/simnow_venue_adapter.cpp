@@ -43,13 +43,23 @@ void SimNowVenueAdapter::prepare() {
     if(i.market->running() || i.gateway->running())
         throw std::logic_error("Prepare SimNow before starting business workers");
     i.started=true; i.used=true;
-    i.gateway->setRequestHandler([&i](std::size_t,const auto& r){i.execution.handleRequest(r);});
-    i.gateway->setPollHandler([&i]{i.execution.pollOrders();});
-    i.market->setPollHandler([&i]{i.market_data.pollMarket();});
+    i.gateway->setRequestCallback(
+        [](void* ctx, std::size_t, const Exchange::ClientRequest& r) {
+            static_cast<Impl*>(ctx)->execution.handleRequest(r);
+        },
+        &i);
+    i.gateway->setPollCallback(
+        [](void* ctx) { static_cast<Impl*>(ctx)->execution.pollOrders(); }, &i);
+    i.market->setPollCallback(
+        [](void* ctx) { static_cast<Impl*>(ctx)->market_data.pollMarket(); }, &i);
     try {
+        i.transport->setDepthSink(
+            [&i](const CThostFtdcDepthMarketDataField& p, const Common::PerformanceTrace& tr) {
+                i.market_data.enqueueDepth(p, tr);
+            });
         i.transport->start(i.config,
-            [&i](auto e){i.execution.enqueue(std::move(e));},
-            [&i](auto e){i.market_data.enqueue(std::move(e));});
+            [&i](const auto& e){i.execution.enqueue(e);},
+            [&i](const auto& e){i.market_data.enqueue(e);});
     } catch(...) { stop(); throw; }
 }
 void SimNowVenueAdapter::waitUntilReady() {
