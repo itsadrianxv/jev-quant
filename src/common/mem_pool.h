@@ -1,44 +1,31 @@
 #pragma once
 
+#include <algorithm>
+#include <bit>
 #include <cstddef>
+#include <cstdint>
+#include <limits>
+#include <new>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
 #include <utility>
 #include <vector>
 
+#include "common/lf_queue.h"
 #include "common/macros.h"
 
 namespace Common {
 
-/// A fixed-capacity pool of T objects, following the reference
-/// implementation in "Building Low-Latency Applications with C++",
-/// chapter 12 (common/mem_pool.h).
+/// A fixed-capacity single-threaded object pool with O(1) allocation and
+/// deallocation.
 ///
-/// The pool allocates all storage once at construction time. allocate()
-/// placement-news the object into the next free block and deallocate() only
-/// marks the block free: the destructor is never called, so T must be
-/// trivially destructible. The pool is not thread-safe; each pool has exactly
-/// one owning thread.
-///
-/// Documented deviations from the reference implementation:
-/// 1. Assertions are macros, so the failure message is only formatted on the
-///    failure path. The reference formats a std::string at every
-///    allocate/deallocate call site and therefore allocates on the happy path.
-/// 2. Exhaustion terminates in every build mode. The reference's optimized
-///    variant compiles its out-of-space assertion out in release builds and
-///    then spins forever when full.
-/// 3. deallocate() takes a mutable pointer; the reference takes a const
-///    pointer and writes through a const cast.
-/// 4. allocate() forwards its arguments; the reference copies them.
-/// 5. T must be trivially destructible (static_assert); the reference calls
-///    no destructor but provides no guard.
-/// 6. Exhaustion is tracked with a flag and revives on deallocation. The
-///    reference terminates on the allocation that consumes the final free
-///    block, because its scan cannot distinguish "no free block remains"
-///    from corruption; that makes full pool utilization impossible. Here all
-///    capacity blocks are usable, and the next allocate() after the pool is
-///    exhausted fails fast.
+/// Storage is pre-allocated once on a cache-line-aligned contiguous buffer.
+/// allocate() placement-news into either the next recycled block (FIFO free
+/// ring, preserving cache warmth and deterministic reuse order) or the next
+/// virgin slot (sequential bump pointer). deallocate() pushes the block's
+/// index into the free ring without invoking ~T(), so T must be trivially
+/// destructible. Exhaustion terminates in every build mode.
 template <typename T>
 class MemPool final {
     static_assert(std::is_trivially_destructible_v<T>,
@@ -46,97 +33,92 @@ class MemPool final {
 
   public:
     explicit MemPool(std::size_t num_elems)
-            : store_(num_elems, {T(), true}) /* pre-allocation of vector storage. */ {
+            : capacity_(num_elems) {
         if (num_elems == 0) {
             throw std::invalid_argument("MemPool capacity must be greater than zero");
         }
-        ASSERT(reinterpret_cast<const ObjectBlock *>(&(store_[0].object_)) ==
-                       &(store_[0]),
-               "T object should be first member of ObjectBlock.");
+        if (num_elems > static_cast<std::size_t>(std::numeric_limits<std::uint32_t>::max()) / 2) {
+            throw std::bad_alloc();
+        }
+        store_.resize(num_elems);
+        data_ = store_.data();
+        const std::size_t ring_size = std::bit_ceil(num_elems);
+        free_ring_.resize(ring_size, 0);
+        free_ring_data_ = free_ring_.data();
+        free_mask_ = ring_size - 1;
+#ifndef NDEBUG
+        in_use_.assign(num_elems, 0);
+#endif
     }
 
-    /// Allocate a new object of type T, use placement new to initialize the
-    /// object, mark the block as in-use and return the object.
+    /// Allocate a new object of type T in O(1) time via placement new.
     template <typename... Args>
-    T *allocate(Args &&...args) noexcept {
-        if (UNLIKELY(exhausted_)) {
+    T* allocate(Args&&... args) noexcept {
+        std::size_t index = 0;
+        if (free_head_ != free_tail_) {
+            index = free_ring_data_[free_head_ & free_mask_];
+            ++free_head_;
+        } else if (LIKELY(virgin_next_ < capacity_)) {
+            index = virgin_next_++;
+        } else {
             FATAL("Memory pool out of space.");
         }
-        auto *obj_block = &(store_[next_free_index_]);
-        ASSERT(obj_block->is_free_, "Expected free ObjectBlock at index:" +
-                                             std::to_string(next_free_index_));
-        T *ret = &(obj_block->object_);
-        ret = new (ret) T(std::forward<Args>(args)...);  // placement new.
-        obj_block->is_free_ = false;
-
-        updateNextFreeIndex();
-
-        return ret;
+#ifndef NDEBUG
+        ASSERT(in_use_[index] == 0,
+               "Expected free ObjectBlock at index:" + std::to_string(index));
+        in_use_[index] = 1;
+#endif
+        return new (data_ + index) T(std::forward<Args>(args)...);
     }
 
-    /// Return the object back to the pool by marking the block as free again.
-    /// The destructor is not called for the object.
-    auto deallocate(T *elem) noexcept {
-        const auto elem_index =
-                (reinterpret_cast<ObjectBlock *>(elem) - &store_[0]);
-        ASSERT(elem_index >= 0 && static_cast<std::size_t>(elem_index) < store_.size(),
+    /// Return the object back to the pool in O(1) time. The destructor is not
+    /// called for the object.
+    auto deallocate(T* elem) noexcept -> void {
+        const auto diff = elem - data_;
+        ASSERT(diff >= 0 && static_cast<std::size_t>(diff) < capacity_,
                "Element being deallocated does not belong to this memory pool.");
-        ASSERT(!store_[elem_index].is_free_, "Expected in-use ObjectBlock at index:" +
-                                                     std::to_string(elem_index));
-        store_[elem_index].is_free_ = true;
-        if (exhausted_) {
-            exhausted_ = false;
-            next_free_index_ = static_cast<std::size_t>(elem_index);
-        }
+        const auto elem_index = static_cast<std::size_t>(diff);
+#ifndef NDEBUG
+        ASSERT(in_use_[elem_index] != 0,
+               "Expected in-use ObjectBlock at index:" + std::to_string(elem_index));
+        in_use_[elem_index] = 0;
+#endif
+        free_ring_data_[free_tail_ & free_mask_] = static_cast<std::uint32_t>(elem_index);
+        ++free_tail_;
     }
 
-    // Deleted default, copy & move constructors and assignment-operators.
+    /// Reset all pool slots to virgin state in O(1) time without touching block
+    /// storage. Valid only when the caller has discarded all live pointers.
+    auto reset() noexcept -> void {
+        virgin_next_ = 0;
+        free_head_ = 0;
+        free_tail_ = 0;
+#ifndef NDEBUG
+        std::fill(in_use_.begin(), in_use_.end(), std::uint8_t{0});
+#endif
+    }
+
     MemPool() = delete;
-
-    MemPool(const MemPool &) = delete;
-
-    MemPool(MemPool &&) = delete;
-
-    MemPool &operator=(const MemPool &) = delete;
-
-    MemPool &operator=(MemPool &&) = delete;
+    MemPool(const MemPool&) = delete;
+    MemPool(MemPool&&) = delete;
+    MemPool& operator=(const MemPool&) = delete;
+    MemPool& operator=(MemPool&&) = delete;
 
   private:
-    /// Find the next available free block to be used for the next allocation.
-    /// When a complete cycle finds no free block the pool is exhausted: the
-    /// flag makes the next allocate() fail fast instead of spinning, and a
-    /// later deallocate() re-seeds the scan at the freed block.
-    auto updateNextFreeIndex() noexcept {
-        const auto initial_free_index = next_free_index_;
-        do {
-            if (store_[next_free_index_].is_free_) {
-                return;
-            }
-            ++next_free_index_;
-            if (UNLIKELY(next_free_index_ == store_.size())) {
-                next_free_index_ = 0;
-            }
-        } while (next_free_index_ != initial_free_index);
-        exhausted_ = true;
-    }
+    std::vector<T, CacheLineAlignedAllocator<T>> store_;
+    T* data_ = nullptr;
+    std::size_t capacity_ = 0;
+    std::size_t virgin_next_ = 0;
 
-    /// It is better to have one vector of structs with two objects than two
-    /// vectors of one object. Consider how these are accessed and cache
-    /// performance.
-    struct ObjectBlock {
-        T object_;
-        bool is_free_ = true;
-    };
+    std::vector<std::uint32_t, CacheLineAlignedAllocator<std::uint32_t>> free_ring_;
+    std::uint32_t* free_ring_data_ = nullptr;
+    std::size_t free_mask_ = 0;
+    std::size_t free_head_ = 0;
+    std::size_t free_tail_ = 0;
 
-    /// We could've chosen to use a std::array that would allocate the memory
-    /// on the stack instead of the heap. We would have to measure to see
-    /// which one yields better performance. It is good to have objects on the
-    /// stack but performance starts getting worse as the size of the pool
-    /// increases.
-    std::vector<ObjectBlock> store_;
-
-    std::size_t next_free_index_ = 0;
-    bool exhausted_ = false;
+#ifndef NDEBUG
+    std::vector<std::uint8_t> in_use_;
+#endif
 };
 
 }  // namespace Common
