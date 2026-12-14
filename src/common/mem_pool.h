@@ -46,9 +46,8 @@ class MemPool final {
         free_ring_.resize(ring_size, 0);
         free_ring_data_ = free_ring_.data();
         free_mask_ = ring_size - 1;
-#ifndef NDEBUG
         in_use_.assign(num_elems, 0);
-#endif
+        in_use_data_ = in_use_.data();
     }
 
     /// Allocate a new object of type T in O(1) time via placement new.
@@ -63,11 +62,9 @@ class MemPool final {
         } else {
             FATAL("Memory pool out of space.");
         }
-#ifndef NDEBUG
-        ASSERT(in_use_[index] == 0,
+        ASSERT(in_use_data_[index] == 0,
                "Expected free ObjectBlock at index:" + std::to_string(index));
-        in_use_[index] = 1;
-#endif
+        in_use_data_[index] = 1;
         return new (data_ + index) T(std::forward<Args>(args)...);
     }
 
@@ -78,11 +75,9 @@ class MemPool final {
         ASSERT(diff >= 0 && static_cast<std::size_t>(diff) < capacity_,
                "Element being deallocated does not belong to this memory pool.");
         const auto elem_index = static_cast<std::size_t>(diff);
-#ifndef NDEBUG
-        ASSERT(in_use_[elem_index] != 0,
+        ASSERT(in_use_data_[elem_index] != 0,
                "Expected in-use ObjectBlock at index:" + std::to_string(elem_index));
-        in_use_[elem_index] = 0;
-#endif
+        in_use_data_[elem_index] = 0;
         free_ring_data_[free_tail_ & free_mask_] = static_cast<std::uint32_t>(elem_index);
         ++free_tail_;
     }
@@ -90,12 +85,12 @@ class MemPool final {
     /// Reset all pool slots to virgin state in O(1) time without touching block
     /// storage. Valid only when the caller has discarded all live pointers.
     auto reset() noexcept -> void {
+        if (virgin_next_ > 0) {
+            std::fill_n(in_use_data_, virgin_next_, std::uint8_t{0});
+        }
         virgin_next_ = 0;
         free_head_ = 0;
         free_tail_ = 0;
-#ifndef NDEBUG
-        std::fill(in_use_.begin(), in_use_.end(), std::uint8_t{0});
-#endif
     }
 
     MemPool() = delete;
@@ -116,9 +111,8 @@ class MemPool final {
     std::size_t free_head_ = 0;
     std::size_t free_tail_ = 0;
 
-#ifndef NDEBUG
     std::vector<std::uint8_t> in_use_;
-#endif
+    std::uint8_t* in_use_data_ = nullptr;
 };
 
 }  // namespace Common

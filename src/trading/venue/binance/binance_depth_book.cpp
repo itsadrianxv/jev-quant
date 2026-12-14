@@ -1,6 +1,7 @@
 #include "trading/venue/binance/binance_depth_book.h"
 
 #include <charconv>
+#include <cmath>
 #include <cstdint>
 #include <stdexcept>
 #include <string>
@@ -22,10 +23,13 @@ inline constexpr double kExactPow10[] = {
     const char* p = s.data();
     const char* end = p + s.size();
     const auto res = std::from_chars(p, end, value);
-    if (LIKELY(res.ec == std::errc{} && res.ptr == end)) {
-        return value;
+    if (UNLIKELY(res.ec != std::errc{} || res.ptr != end)) {
+        value = std::stod(s);
     }
-    return std::stod(s);
+    if (UNLIKELY(!std::isfinite(value))) {
+        throw std::invalid_argument("Non-finite Binance decimal value: " + s);
+    }
+    return value;
 }
 
 /// Fast IEEE-754 bit-exact decimal parser for Binance price/qty strings.

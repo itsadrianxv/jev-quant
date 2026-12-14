@@ -38,7 +38,7 @@ TradeEngine::TradeEngine(
         ticker_order_books_[ticker_id] =
                 std::make_unique<MarketOrderBook>(ticker_id);
     }
-    next_jev_evaluation_at_ = std::chrono::steady_clock::now();
+    next_jev_evaluation_at_ns_ = Common::nowSteadyNs();
 }
 
 TradeEngine::TradeEngine(
@@ -370,9 +370,10 @@ auto TradeEngine::attachJevEvaluationQueue(
         throw std::invalid_argument("Invalid Jev evaluation queue configuration");
     }
     outgoing_jev_evaluations_ = evaluations;
-    jev_evaluation_interval_ = interval;
+    jev_evaluation_interval_ns_ = static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(interval).count());
     jev_ticker_id_ = ticker_id;
-    next_jev_evaluation_at_ = std::chrono::steady_clock::now();
+    next_jev_evaluation_at_ns_ = Common::nowSteadyNs();
 }
 
 auto TradeEngine::readVenueSnapshot(AccountState& account,
@@ -405,19 +406,14 @@ auto TradeEngine::scheduleJevEvaluation() -> bool {
         return false;
     }
 
+    // Use Common::nowSteadyNs() for both cadence throttling and Measurement
+    // admission checks so TradeEngine and Measurement share one clock domain.
     std::uint64_t now_ns = 0;
-    std::chrono::steady_clock::time_point now{};
-    const bool check_interval = jev_evaluation_interval_.count() > 0;
+    const bool check_interval = jev_evaluation_interval_ns_ > 0;
     if (check_interval) {
-        now = std::chrono::steady_clock::now();
-        if (now < next_jev_evaluation_at_) {
+        now_ns = Common::nowSteadyNs();
+        if (now_ns < next_jev_evaluation_at_ns_) {
             return false;
-        }
-        if (UNLIKELY(measurement_ != nullptr)) {
-            now_ns = static_cast<std::uint64_t>(
-                    std::chrono::duration_cast<std::chrono::nanoseconds>(
-                            now.time_since_epoch())
-                            .count());
         }
     } else if (UNLIKELY(measurement_ != nullptr)) {
         now_ns = Common::nowSteadyNs();
@@ -443,7 +439,7 @@ auto TradeEngine::scheduleJevEvaluation() -> bool {
                               });
     }
     if (check_interval) {
-        next_jev_evaluation_at_ = now + jev_evaluation_interval_;
+        next_jev_evaluation_at_ns_ = now_ns + jev_evaluation_interval_ns_;
     }
     return true;
 }

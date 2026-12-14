@@ -313,9 +313,12 @@ class AsyncLogger final {
                 return;
             }
             owner_token_ = currentThreadToken();
-            state_->bound.store(true, std::memory_order_release);
             if (owner_logger_ != nullptr) {
+                std::scoped_lock lock(owner_logger_->mutex_);
+                state_->bound.store(true, std::memory_order_release);
                 owner_logger_->binding_cv_.notify_all();
+            } else {
+                state_->bound.store(true, std::memory_order_release);
             }
         }
 

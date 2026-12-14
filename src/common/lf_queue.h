@@ -2,7 +2,6 @@
 
 #include <atomic>
 #include <bit>
-#include <cassert>
 #include <cstddef>
 #include <exception>
 #include <new>

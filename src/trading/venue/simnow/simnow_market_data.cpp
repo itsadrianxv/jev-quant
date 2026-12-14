@@ -14,11 +14,10 @@ using Ctp::stage;
 
 std::uint32_t parseDayNumber(const char* day) noexcept {
     if (!day || !day[0]) return 0;
-    const char* end = day;
-    while (*end != '\0') ++end;
+    const auto len = ::strnlen(day, sizeof(TThostFtdcDateType) - 1);
     std::uint32_t value = 0;
-    const auto res = std::from_chars(day, end, value);
-    return (res.ec == std::errc{} && res.ptr == end) ? value : 0;
+    const auto res = std::from_chars(day, day + len, value);
+    return (res.ec == std::errc{} && res.ptr == day + len) ? value : 0;
 }
 }  // namespace
 
@@ -37,16 +36,18 @@ void SimNowMarketData::enqueueDepth(const CThostFtdcDepthMarketDataField& p,
                 inst_len < sizeof(p.InstrumentID) &&
                 std::memcmp(p.InstrumentID, config.instrument.data(), inst_len + 1) == 0;
         if (LIKELY(slot->instrument_matches)) {
-            std::memcpy(slot->trading_day, p.TradingDay, sizeof(slot->trading_day));
+            std::memcpy(slot->trading_day, p.TradingDay, sizeof(slot->trading_day) - 1);
+            slot->trading_day[sizeof(slot->trading_day) - 1] = '\0';
             slot->last_price = p.LastPrice;
             slot->upper_limit = p.UpperLimitPrice;
             slot->lower_limit = p.LowerLimitPrice;
             slot->open_interest = p.OpenInterest;
-            slot->u.depth_vol.volume = p.Volume;
+            slot->u.depth_vol = {
+                    p.Volume,
+                    {p.BidVolume1, p.BidVolume2, p.BidVolume3, p.BidVolume4, p.BidVolume5},
+                    {p.AskVolume1, p.AskVolume2, p.AskVolume3, p.AskVolume4, p.AskVolume5}};
             slot->bid_price = {p.BidPrice1, p.BidPrice2, p.BidPrice3, p.BidPrice4, p.BidPrice5};
             slot->ask_price = {p.AskPrice1, p.AskPrice2, p.AskPrice3, p.AskPrice4, p.AskPrice5};
-            slot->u.depth_vol.bid_vol = {p.BidVolume1, p.BidVolume2, p.BidVolume3, p.BidVolume4, p.BidVolume5};
-            slot->u.depth_vol.ask_vol = {p.AskVolume1, p.AskVolume2, p.AskVolume3, p.AskVolume4, p.AskVolume5};
         }
         if (UNLIKELY(trace.source_id != 0)) {
             slot->trace = trace;
@@ -69,8 +70,7 @@ void SimNowMarketData::enqueue(const Ctp::Event& event) noexcept {
     // One SDK producer and one business-worker consumer per bounded SPSC queue.
     if (auto* slot = market_events.tryGetNextToWriteTo()) {
         slot->kind = event.kind;
-        slot->u.ctrl.request_id = event.request_id;
-        slot->u.ctrl.error = event.error;
+        slot->u.ctrl = {event.request_id, event.error};
         slot->last = event.last;
         slot->has_depth = false;
         slot->instrument_matches = false;
@@ -199,12 +199,17 @@ void SimNowMarketData::pollMarket() noexcept {
         for (std::size_t batch = 0; batch < 256; ++batch) {
             auto* pending = market_events.getNextToReadMutable();
             if (!pending) break;
+            // Capture dequeue timestamp before dereferencing the slot payload
+            // (matching TradeEngine::processMarketUpdates) so LFENCE+RDTSC does
+            // not stall serially behind a cross-core L3 miss on pending->trace.
+            const auto received_ns =
+                    UNLIKELY(config.measurement != nullptr) ? Common::nowSteadyNs() : 0;
             if (UNLIKELY(control.stopping.load(std::memory_order_acquire) ||
                          control.fatal.load(std::memory_order_acquire))) {
                 break;
             }
             if (UNLIKELY(pending->trace.source_id != 0)) {
-                pending->trace.t[1] = Common::nowSteadyNs();
+                pending->trace.t[1] = received_ns;
             }
             try { marketEvent(*pending); } catch(const std::exception& ex) { control.signalFailure(ex.what()); }
             market_events.updateReadIndex();

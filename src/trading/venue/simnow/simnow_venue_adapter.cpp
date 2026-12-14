@@ -44,8 +44,8 @@ void SimNowVenueAdapter::prepare() {
         throw std::logic_error("Prepare SimNow before starting business workers");
     i.started=true; i.used=true;
     i.gateway->setRequestCallback(
-        [](void* ctx, std::size_t, const Exchange::ClientRequest& r) {
-            static_cast<Impl*>(ctx)->execution.handleRequest(r);
+        [](void* ctx, std::size_t, Exchange::ClientRequest& r) {
+            static_cast<Impl*>(ctx)->execution.handleRequestMutable(r);
         },
         &i);
     i.gateway->setPollCallback(

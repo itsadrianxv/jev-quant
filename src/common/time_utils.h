@@ -3,10 +3,12 @@
 #include <chrono>
 #include <cstdint>
 #if defined(__linux__) && (defined(__x86_64__) || defined(_M_X64))
+#include <cerrno>
 #include <cpuid.h>
+#include <cstring>
 #include <ctime>
-#include <fstream>
-#include <string>
+#include <fcntl.h>
+#include <unistd.h>
 #include <utility>
 #include <x86intrin.h>
 #endif
@@ -28,11 +30,34 @@ __extension__ using uint128_t = unsigned __int128;
 }
 
 [[nodiscard]] inline auto readTscOrdered() noexcept -> std::uint64_t {
-    // Compiler barrier prevents hoisting across surrounding loads/stores without
-    // incurring the ~6 ns Zen-4 LFENCE pipeline-drain penalty; cross-thread queue
-    // boundaries already carry acquire/release ordering.
-    asm volatile("" ::: "memory");
+    // LFENCE serializes all prior loads/instructions before RDTSC so boundary
+    // timestamps cannot be hoisted ahead of queue loads or measured work.
+    _mm_lfence();
     return __rdtsc();
+}
+
+[[nodiscard]] inline auto isLinuxClocksourceTsc() noexcept -> bool {
+    const int fd = ::open(
+            "/sys/devices/system/clocksource/clocksource0/current_clocksource",
+            O_RDONLY);
+    if (fd < 0) return false;
+    char buf[32]{};
+    const ssize_t n = ::read(fd, buf, sizeof(buf) - 1);
+    ::close(fd);
+    if (n <= 0) return false;
+    std::size_t len = static_cast<std::size_t>(n);
+    while (len > 0 && (buf[len - 1] == '\n' || buf[len - 1] == '\r' || buf[len - 1] == ' ')) {
+        --len;
+    }
+    return len == 3 && std::memcmp(buf, "tsc", 3) == 0;
+}
+
+inline auto sleepUninterrupted(long ns) noexcept -> void {
+    struct timespec req{0, ns};
+    struct timespec rem{};
+    while (::nanosleep(&req, &rem) == -1 && errno == EINTR) {
+        req = rem;
+    }
 }
 
 // Calibrated invariant-TSC monotonic clock anchored to CLOCK_MONOTONIC.
@@ -51,10 +76,7 @@ struct TscClock {
         __get_cpuid(0x80000007U, &eax, &ebx, &ecx, &edx);
         if ((edx & (1U << 8)) == 0U) return;  // Invariant TSC required.
 
-        std::ifstream src(
-                "/sys/devices/system/clocksource/clocksource0/current_clocksource");
-        std::string name;
-        if (!(src >> name) || name != "tsc") return;
+        if (!isLinuxClocksourceTsc()) return;
 
         auto samplePair = []() noexcept {
             std::uint64_t best_gap = ~std::uint64_t{0};
@@ -75,8 +97,7 @@ struct TscClock {
         };
 
         const auto [tsc0, ns0] = samplePair();
-        struct timespec req{0, 5000000};  // 5 ms calibration window.
-        ::nanosleep(&req, nullptr);
+        sleepUninterrupted(5000000);  // 5 ms calibration window.
         const auto [tsc1, ns1] = samplePair();
         if (tsc1 <= tsc0 || ns1 <= ns0) return;
 
@@ -108,11 +129,21 @@ inline const TscClock kTscClock{};
 }  // namespace detail
 #endif
 
+/// Name of the active monotonic clock backend recorded in capture metadata.
+[[nodiscard]] inline auto steadyClockName() noexcept -> const char* {
+#if defined(__linux__) && (defined(__x86_64__) || defined(_M_X64))
+    if (detail::kTscClock.enabled) {
+        return "calibrated_tsc_nanoseconds";
+    }
+#endif
+    return "steady_clock_nanoseconds";
+}
+
 /// Monotonic nanosecond timestamp source for latency measurement.
 ///
-/// Uses a calibrated invariant-TSC clock anchored to CLOCK_MONOTONIC on Linux
-/// x86-64 hosts whose active kernel clocksource is `tsc`, and falls back to
-/// std::chrono::steady_clock elsewhere. Never uses a wall clock.
+/// Uses a serialized, calibrated invariant-TSC clock anchored to CLOCK_MONOTONIC
+/// on Linux x86-64 hosts whose active kernel clocksource is `tsc`, and falls back
+/// to std::chrono::steady_clock elsewhere. Never uses a wall clock.
 [[nodiscard]] inline auto nowSteadyNs() noexcept -> std::uint64_t {
 #if defined(__linux__) && (defined(__x86_64__) || defined(_M_X64))
     if (LIKELY(detail::kTscClock.enabled)) {

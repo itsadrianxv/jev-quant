@@ -30,6 +30,12 @@ class FlatLevelSide final {
     static constexpr std::size_t kHalfCap = kLeafCap / 2;
     static constexpr std::size_t kMaxLeaves = (2 * kMaxLevels) / kLeafCap + 8;
 
+    static_assert(std::is_trivially_copyable_v<PriceT> &&
+                  std::is_trivially_copyable_v<QtyT>,
+                  "FlatLevelSide requires trivially copyable price and quantity types");
+    static_assert(kMaxLeaves <= std::numeric_limits<std::uint16_t>::max(),
+                  "FlatLevelSide leaf index exceeds uint16_t range");
+
     static constexpr PriceT kWorstSentinel = []() constexpr {
         if constexpr (std::is_floating_point_v<PriceT>) {
             return kDescending ? -std::numeric_limits<PriceT>::infinity()
@@ -226,6 +232,7 @@ class FlatLevelSide final {
     }
 
     auto allocLeaf() noexcept -> std::uint16_t {
+        ASSERT(free_top_ > 0, "FlatLevelSide leaf pool exhausted");
         return free_leaves_[--free_top_];
     }
 
@@ -349,6 +356,38 @@ class FlatLevelSide final {
         removeLeafEntry(li + 1);
     }
 
+    [[gnu::noinline]] auto borrowFromRight(std::size_t li) noexcept -> void {
+        auto& left = leaf_pool_data_[leaves_[li]];
+        auto& right = leaf_pool_data_[leaves_[li + 1]];
+        left.prices[left.count] = right.prices[0];
+        left.qtys[left.count] = right.qtys[0];
+        ++left.count;
+        dir_worst_[li] = left.prices[left.count - 1];
+
+        const std::size_t tail = right.count - 1;
+        std::memmove(right.prices.data(), right.prices.data() + 1,
+                     tail * sizeof(PriceT));
+        std::memmove(right.qtys.data(), right.qtys.data() + 1,
+                     tail * sizeof(QtyT));
+        --right.count;
+        right.prices[right.count] = kWorstSentinel;
+    }
+
+    [[gnu::noinline]] auto borrowFromLeft(std::size_t li) noexcept -> void {
+        auto& left = leaf_pool_data_[leaves_[li - 1]];
+        auto& right = leaf_pool_data_[leaves_[li]];
+        std::memmove(right.prices.data() + 1, right.prices.data(),
+                     right.count * sizeof(PriceT));
+        std::memmove(right.qtys.data() + 1, right.qtys.data(),
+                     right.count * sizeof(QtyT));
+        --left.count;
+        right.prices[0] = left.prices[left.count];
+        right.qtys[0] = left.qtys[left.count];
+        left.prices[left.count] = kWorstSentinel;
+        ++right.count;
+        dir_worst_[li - 1] = left.prices[left.count - 1];
+    }
+
     auto eraseFromLeaf(std::size_t li, std::size_t pos) noexcept -> void {
         auto& leaf = leaf_pool_data_[leaves_[li]];
         const std::size_t tail = leaf.count - (pos + 1);
@@ -369,13 +408,22 @@ class FlatLevelSide final {
         if (pos == leaf.count) {
             dir_worst_[li] = leaf.prices[leaf.count - 1];
         }
-        if (leaf.count <= kHalfCap && leaf_count_ > 1) {
-            if (li + 1 < leaf_count_ &&
-                leaf.count + leaf_pool_data_[leaves_[li + 1]].count <= kLeafCap) {
-                mergeWithNext(li);
-            } else if (li > 0 &&
-                       leaf_pool_data_[leaves_[li - 1]].count + leaf.count <= kLeafCap) {
-                mergeWithNext(li - 1);
+        // Maintain the B+tree minimum-occupancy invariant (count >= kHalfCap
+        // whenever leaf_count_ > 1) via merge or single-element borrow so
+        // leaf_count_ <= max(1, live_levels_ / kHalfCap) < kMaxLeaves always.
+        if (UNLIKELY(leaf.count < kHalfCap && leaf_count_ > 1)) {
+            if (li + 1 < leaf_count_) {
+                if (leaf.count + leaf_pool_data_[leaves_[li + 1]].count <= kLeafCap) {
+                    mergeWithNext(li);
+                } else {
+                    borrowFromRight(li);
+                }
+            } else {
+                if (leaf_pool_data_[leaves_[li - 1]].count + leaf.count <= kLeafCap) {
+                    mergeWithNext(li - 1);
+                } else {
+                    borrowFromLeft(li);
+                }
             }
         }
     }

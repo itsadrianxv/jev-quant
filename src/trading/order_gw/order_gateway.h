@@ -55,7 +55,9 @@ class OrderGateway final {
     }
 
     /// Low-overhead raw function pointer alternative to setRequestHandler().
-    void setRequestCallback(void (*fn)(void*, std::size_t, const Exchange::ClientRequest&),
+    /// Receives a mutable reference to the queue slot exclusively owned by the
+    /// gateway thread until processPending() advances the read index.
+    void setRequestCallback(void (*fn)(void*, std::size_t, Exchange::ClientRequest&),
                             void* ctx) noexcept {
         request_handler_ = {};
         request_fn_ = fn;
@@ -100,7 +102,7 @@ class OrderGateway final {
     Exchange::ClientRequestLFQueue* outgoing_requests_ = nullptr;
     Exchange::ClientResponseLFQueue* incoming_responses_ = nullptr;
     RequestHandler request_handler_;
-    void (*request_fn_)(void*, std::size_t, const Exchange::ClientRequest&) = nullptr;
+    void (*request_fn_)(void*, std::size_t, Exchange::ClientRequest&) = nullptr;
     void* request_ctx_ = nullptr;
     std::function<void()> poll_handler_;
     void (*poll_fn_)(void*) = nullptr;

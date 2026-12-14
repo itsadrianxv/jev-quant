@@ -114,7 +114,10 @@ class TradeEngine final {
     void updateVenueState(bool ready, AccountState account, double multiplier) {
         std::scoped_lock lock(venue_write_mutex_);
         const auto seq = venue_seq_.load(std::memory_order_relaxed);
-        venue_seq_.store(seq + 1, std::memory_order_release);
+        venue_seq_.store(seq + 1, std::memory_order_relaxed);
+        // Release fence strictly orders odd seq before relaxed payload stores
+        // and synchronizes with readVenueSnapshot()'s acquire fence.
+        std::atomic_thread_fence(std::memory_order_release);
         venue_available_margin_.store(account.available_margin_, std::memory_order_relaxed);
         venue_used_margin_.store(account.used_margin_, std::memory_order_relaxed);
         venue_equity_.store(account.equity_, std::memory_order_relaxed);
@@ -128,6 +131,7 @@ class TradeEngine final {
         }
     }
     void disableVenueTrading() noexcept {
+        std::scoped_lock lock(venue_write_mutex_);
         venue_ready_.store(false, std::memory_order_release);
         for (auto& id : latest_evaluation_ids_) {
             id.store(0, std::memory_order_release);
@@ -208,8 +212,8 @@ class TradeEngine final {
     std::array<std::atomic<std::uint64_t>, Common::ME_MAX_TICKERS> latest_evaluation_ids_{};
     std::array<FeatureEngine, Common::ME_MAX_TICKERS> feature_engines_{};
     JevEvaluationStateLFQueue* outgoing_jev_evaluations_ = nullptr;
-    std::chrono::milliseconds jev_evaluation_interval_{2000};
-    std::chrono::steady_clock::time_point next_jev_evaluation_at_{};
+    std::uint64_t jev_evaluation_interval_ns_ = 2000000000ULL;
+    std::uint64_t next_jev_evaluation_at_ns_ = 0;
     Common::TickerId jev_ticker_id_ = 0;
     std::uint64_t next_evaluation_id_ = 1;
     Common::Qty decision_order_quantity_ = 1;

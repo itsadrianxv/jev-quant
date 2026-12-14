@@ -183,6 +183,8 @@ struct PositionInfo {
         const auto mid_price =
                 (static_cast<double>(bbo_->bid_price_) +
                  static_cast<double>(bbo_->ask_price_)) * 0.5;
+        static_assert(static_cast<std::size_t>(Common::PositionDay::MAX) == 2,
+                      "PositionInfo unrolled PnL assumes TODAY/YESTERDAY only");
         const auto cost =
                 position_days_[0].open_vwap_ * static_cast<double>(position_days_[0].qty_) +
                 position_days_[1].open_vwap_ * static_cast<double>(position_days_[1].qty_);

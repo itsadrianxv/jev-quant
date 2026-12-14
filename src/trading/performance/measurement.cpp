@@ -52,7 +52,7 @@ void Measurement::exportTrace(const std::string& directory, bool healthy, std::u
     const auto end = end_.load();
     const auto completed_at = end ? end : now;
     nlohmann::json meta{{"schema", 1},
-        {"clock", "steady_clock_nanoseconds"}, {"start_ns", start}, {"end_ns", end}, {"export_ns", now},
+        {"clock", Common::steadyClockName()}, {"start_ns", start}, {"end_ns", end}, {"export_ns", now},
         {"window_ns", window_ns_}, {"grace_ns", grace_ns_}, {"capacity", samples_.size()},
         {"samples", size_}, {"new_samples", new_count}, {"overflow", overflow_},
         {"healthy", healthy}, {"provider_failures", failures},

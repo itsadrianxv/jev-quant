@@ -6,15 +6,17 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-# Enable Link-Time Optimization for optimized builds (Release / RelWithDebInfo)
-# so cross-TU hot-path calls inline cleanly across libjev_trading_core.a without
-# slowing down Debug compilation.
+# Helper to enable Link-Time Optimization on project targets in optimized builds
+# without pulling FetchContent third-party dependencies (googletest/curl) into LTO.
 include(CheckIPOSupported)
 check_ipo_supported(RESULT JEV_IPO_SUPPORTED OUTPUT JEV_IPO_ERROR)
-if(JEV_IPO_SUPPORTED)
-    set(CMAKE_INTERPROCEDURAL_OPTIMIZATION_RELEASE ON)
-    set(CMAKE_INTERPROCEDURAL_OPTIMIZATION_RELWITHDEBINFO ON)
-endif()
+function(jev_enable_release_ipo target_name)
+    if(JEV_IPO_SUPPORTED)
+        set_target_properties(${target_name} PROPERTIES
+                INTERPROCEDURAL_OPTIMIZATION_RELEASE ON
+                INTERPROCEDURAL_OPTIMIZATION_RELWITHDEBINFO ON)
+    endif()
+endfunction()
 
 add_library(jev_common INTERFACE)
 target_include_directories(jev_common INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}/src")
@@ -39,12 +41,14 @@ add_library(jev_trading_core STATIC
         src/tools/jev_variant.cpp
 )
 target_link_libraries(jev_trading_core PUBLIC jev_domain)
+jev_enable_release_ipo(jev_trading_core)
 include(CheckIncludeFileCXX)
 check_include_file_cxx("valgrind/callgrind.h" JEV_HAVE_CALLGRIND)
 if(JEV_HAVE_CALLGRIND)
     target_compile_definitions(jev_trading_core PRIVATE JEV_HAVE_CALLGRIND=1)
     add_executable(callgrind_scope_test tests/integration/callgrind_scope_test.cpp)
     target_link_libraries(callgrind_scope_test PRIVATE jev_trading_core)
+    jev_enable_release_ipo(callgrind_scope_test)
 endif()
 target_include_directories(jev_trading_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_compile_options(jev_trading_core PRIVATE -Wall -Wextra -Wpedantic)
@@ -197,6 +201,7 @@ function(jev_add_gtest_test name)
     add_executable(${name} ${ARG_SOURCES})
     target_link_libraries(${name} PRIVATE jev_trading_core GTest::gtest_main)
     target_compile_options(${name} PRIVATE -Wall -Wextra -Wpedantic)
+    jev_enable_release_ipo(${name})
     gtest_discover_tests(${name} PROPERTIES LABELS ${ARG_LABEL}
             DISCOVERY_TIMEOUT 120)
 endfunction()
@@ -206,6 +211,7 @@ if(JEV_ENABLE_SIMNOW)
             SOURCES tests/integration/simnow_adapter_test.cpp)
     add_executable(simnow_live_smoke tests/integration/simnow_live_smoke.cpp)
     target_link_libraries(simnow_live_smoke PRIVATE jev_trading_core)
+    jev_enable_release_ipo(simnow_live_smoke)
 endif()
 
 if(JEV_ENABLE_SIMEX)
@@ -248,10 +254,12 @@ target_compile_definitions(integration_tests PRIVATE
 add_executable(jev_replay src/tools/jev_replay.cpp)
 target_link_libraries(jev_replay PRIVATE jev_trading_core)
 target_compile_options(jev_replay PRIVATE -Wall -Wextra -Wpedantic)
+jev_enable_release_ipo(jev_replay)
 
 add_executable(jev_trading src/trading_main.cpp)
 target_link_libraries(jev_trading PRIVATE jev_trading_core)
 target_compile_options(jev_trading PRIVATE -Wall -Wextra -Wpedantic)
+jev_enable_release_ipo(jev_trading)
 
 if (JEV_ENABLE_LIVE_TESTS)
     add_executable(jev_live_smoke tests/integration/jev_live_smoke.cpp)

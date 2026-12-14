@@ -34,7 +34,8 @@ inline Common::Price price(double value) noexcept {
     if (UNLIKELY(!((value > 0.0) & (value < kMaxValidPrice)))) {
         return Common::Price_INVALID;
     }
-    return static_cast<Common::Price>(value * kScale + 0.5);
+    const auto rounded = static_cast<Common::Price>(value * kScale + 0.5);
+    return UNLIKELY(rounded <= 0) ? Common::Price_INVALID : rounded;
 }
 
 inline double decimal(Common::Price value) noexcept {

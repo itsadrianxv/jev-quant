@@ -34,11 +34,10 @@ void copyCStr(char (&dst)[N], const char* src) noexcept {
 
 std::uint32_t parseTradingDayNum(const char* day) noexcept {
     if (!day || !day[0]) return 0;
-    const char* end = day;
-    while (*end != '\0') ++end;
+    const auto len = ::strnlen(day, sizeof(TThostFtdcDateType) - 1);
     std::uint32_t value = 0;
-    const auto res = std::from_chars(day, end, value);
-    return (res.ec == std::errc{} && res.ptr == end) ? value : 0;
+    const auto res = std::from_chars(day, day + len, value);
+    return (res.ec == std::errc{} && res.ptr == day + len) ? value : 0;
 }
 
 void logResponseFast(Common::OrderId order_id, Exchange::ClientResponseType type, int qty) {
@@ -59,7 +58,7 @@ void logResponseFast(Common::OrderId order_id, Exchange::ClientResponseType type
     p += sizeof(kQty) - 1;
     p = std::to_chars(p, buf + sizeof(buf) - 1, qty).ptr;
     *p++ = '\n';
-    std::clog.write(buf, static_cast<std::streamsize>(p - buf));
+    std::osyncstream(std::clog).write(buf, static_cast<std::streamsize>(p - buf));
 }
 }  // namespace
 
@@ -106,7 +105,7 @@ void SimNowExecution::initPriceTick(Common::Price tick) noexcept {
     const auto d = static_cast<std::uint64_t>(tick);
     const unsigned int k = static_cast<unsigned int>(std::countr_zero(d));
     const std::uint64_t odd = d >> k;
-    // Compute odd^{-1} mod 2^64 via Newton-Raphson (exact in 5 iterations).
+    // Compute odd^{-1} mod 2^64 via Newton-Raphson (exact in 6 iterations from inv=1).
     std::uint64_t inv = 1;
     for (int i = 0; i < 6; ++i) {
         inv *= 2ULL - odd * inv;
@@ -136,13 +135,13 @@ void SimNowExecution::markDone(Order& o) noexcept {
 
 SimNowExecution::Order* SimNowExecution::findByRef(const char* ref_str) noexcept {
     if (UNLIKELY(!ref_str || !ref_str[0])) return nullptr;
-    const char* end = ref_str;
-    while (*end != '\0') ++end;
+    const auto len = ::strnlen(ref_str, sizeof(TThostFtdcOrderRefType) - 1);
     std::uint64_t ref_num = 0;
-    const auto res = std::from_chars(ref_str, end, ref_num);
-    if (UNLIKELY(res.ec != std::errc{} || res.ptr != end)) return nullptr;
+    const auto res = std::from_chars(ref_str, ref_str + len, ref_num);
+    if (UNLIKELY(res.ec != std::errc{} || res.ptr != ref_str + len)) return nullptr;
     auto& slot = order_ring_[ref_num & kOrderRingMask];
-    if (LIKELY(slot.occupied && slot.ref_num == ref_num)) {
+    if (LIKELY(slot.occupied && slot.ref_num == ref_num &&
+               std::strcmp(slot.ref, ref_str) == 0)) {
         return &slot;
     }
     return nullptr;
@@ -198,7 +197,12 @@ void SimNowExecution::rejectRequest(const Exchange::ClientRequest& r) {
 }
 
 void SimNowExecution::handleRequest(const Exchange::ClientRequest& request) noexcept {
-    try { submit(request); }
+    try { submit(request, nullptr); }
+    catch (const std::exception& ex) { fail(ex.what()); }
+}
+
+void SimNowExecution::handleRequestMutable(Exchange::ClientRequest& request) noexcept {
+    try { submit(request, &request.trace_); }
     catch (const std::exception& ex) { fail(ex.what()); }
 }
 
@@ -298,7 +302,8 @@ void SimNowExecution::cancel(Order& o, const Exchange::ClientRequest* observed) 
     }
 }
 
-void SimNowExecution::submit(const Exchange::ClientRequest& r) {
+void SimNowExecution::submit(const Exchange::ClientRequest& r,
+                             Common::PerformanceTrace* mutable_trace) {
     if (UNLIKELY(r.client_id_ != gateway->clientId() || r.ticker_id_ != config.ticker_id)) {
         throw std::runtime_error("SimNow request identity mismatch");
     }
@@ -328,7 +333,8 @@ void SimNowExecution::submit(const Exchange::ClientRequest& r) {
         return;
     }
     if (UNLIKELY(r.price_ <= 0 || r.price_ == Common::Price_INVALID ||
-                 price_tick_ == Common::Price_INVALID || !isOnPriceTick(r.price_))) {
+                 price_tick_ <= 0 || price_tick_ == Common::Price_INVALID ||
+                 !isOnPriceTick(r.price_))) {
         rejectRequest(r);
         return;
     }
@@ -336,6 +342,9 @@ void SimNowExecution::submit(const Exchange::ClientRequest& r) {
     auto& p = working_order_;
     const auto ref_num = ++next_ref;
     const auto ref_res = std::to_chars(p.OrderRef, p.OrderRef + sizeof(p.OrderRef) - 1, ref_num);
+    if (UNLIKELY(ref_res.ec != std::errc{})) {
+        throw std::invalid_argument("CTP field exceeds SDK width");
+    }
     *ref_res.ptr = '\0';
     p.Direction = side > 0 ? THOST_FTDC_D_Buy : THOST_FTDC_D_Sell;
     p.CombOffsetFlag[0] = open ? THOST_FTDC_OF_Open : THOST_FTDC_OF_CloseToday;
@@ -371,9 +380,14 @@ void SimNowExecution::submit(const Exchange::ClientRequest& r) {
 
     int rc = 0;
     if (UNLIKELY(config.measurement != nullptr && r.trace_.t[4] != 0)) {
-        auto trace = r.trace_;
-        rc = transport->insertObserved(p, insert_id, trace);
-        config.measurement->recordTrace(r, trace, rc);
+        if (LIKELY(mutable_trace != nullptr)) {
+            rc = transport->insertObserved(p, insert_id, *mutable_trace);
+            config.measurement->recordTrace(r, *mutable_trace, rc);
+        } else {
+            auto trace = r.trace_;
+            rc = transport->insertObserved(p, insert_id, trace);
+            config.measurement->recordTrace(r, trace, rc);
+        }
     } else {
         Common::PerformanceTrace empty_trace{};
         rc = transport->insertObserved(p, insert_id, empty_trace);
@@ -538,7 +552,8 @@ void SimNowExecution::event(const Ctp::Event& e) {
         const auto tick = Ctp::price(p->PriceTick);
         if (std::strcmp(p->ExchangeID, "SHFE") != 0 ||
             p->ProductClass != THOST_FTDC_PC_Futures || !p->IsTrading || p->VolumeMultiple <= 0 ||
-            tick == Common::Price_INVALID || p->MinLimitOrderVolume > 1 || p->MaxLimitOrderVolume < 1) {
+            tick <= 0 || tick == Common::Price_INVALID || p->MinLimitOrderVolume > 1 ||
+            p->MaxLimitOrderVolume < 1) {
             throw std::runtime_error("Configured instrument is not an eligible SHFE futures contract");
         }
         instrument = *p;
@@ -575,12 +590,14 @@ void SimNowExecution::event(const Ctp::Event& e) {
 }
 
 void SimNowExecution::pollOrders() noexcept {
+    // Advance the periodic clock divider unconditionally so 30s account refresh
+    // stays active even while ready == false (e.g. during invalid-quote pauses).
+    const bool clock_tick = (++poll_clock_counter_ & 1023U) == 0U;
+
     // Ultra-lean steady-state fast path: when active, healthy, no pending trader
-    // callbacks, and between 1024-poll clock checks, return in a handful of cycles
-    // so OrderGateway::run() immediately returns to checking outgoing_requests_.
+    // callbacks, and between 1024-poll clock checks, return in a handful of cycles.
     if (LIKELY(startup_done && ready && !account_dirty_ && state_published &&
-               query_id == 0 && queries.empty() &&
-               ((++poll_clock_counter_ & 1023U) != 0U))) {
+               query_id == 0 && queries.empty() && !clock_tick)) {
         if (LIKELY(trader_events.getNextToRead() == nullptr &&
                    !control.stopping.load(std::memory_order_acquire) &&
                    !control.fatal.load(std::memory_order_acquire) &&
@@ -622,8 +639,7 @@ void SimNowExecution::pollOrders() noexcept {
             return;
         }
 
-        const bool need_clock = !startup_done || query_id != 0 || !queries.empty() ||
-                                ((poll_clock_counter_ & 1023U) == 0U);
+        const bool need_clock = !startup_done || query_id != 0 || !queries.empty() || clock_tick;
         if (UNLIKELY(need_clock)) {
             const auto now = Clock::now();
             if (query_id && now > query_deadline) {

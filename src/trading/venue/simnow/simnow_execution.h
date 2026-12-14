@@ -19,6 +19,7 @@ class SimNowExecution {
                     Ctp::Transport* transport, SimNowControl& control, StateSink sink);
     void enqueue(const Ctp::Event& event) noexcept;
     void handleRequest(const Exchange::ClientRequest& request) noexcept;
+    void handleRequestMutable(Exchange::ClientRequest& request) noexcept;
     void pollOrders() noexcept;
     void state(bool enabled);
     bool outstanding() const noexcept { return active_order_count_ != 0; }
@@ -102,7 +103,7 @@ class SimNowExecution {
                  Common::Price price = Common::Price_INVALID);
     void finish(Order& o);
     void cancel(Order& o, const Exchange::ClientRequest* observed = nullptr);
-    void submit(const Exchange::ClientRequest& r);
+    void submit(const Exchange::ClientRequest& r, Common::PerformanceTrace* mutable_trace = nullptr);
     void orderEvent(const CThostFtdcOrderField& p);
     void tradeEvent(const CThostFtdcTradeField& p);
     void event(const Ctp::Event& e);
