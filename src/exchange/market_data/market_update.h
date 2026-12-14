@@ -63,18 +63,19 @@ struct DepthSnapshot {
 };
 
 struct MarketUpdate {
-    MarketUpdateType type_ = MarketUpdateType::INVALID;
-
-    Common::PerformanceTrace trace_{};
-
+    // Hot incremental header fields live on cache line 0; depth snapshot and optional
+    // performance trace follow (320 bytes = 5 exact cache lines vs 328).
     Common::OrderId order_id_ = Common::OrderId_INVALID;
-    Common::TickerId ticker_id_ = Common::TickerId_INVALID;
-    Common::Side side_ = Common::Side::INVALID;
     Common::Price price_ = Common::Price_INVALID;
-    Common::Qty qty_ = Common::Qty_INVALID;
     Common::Priority priority_ = Common::Priority_INVALID;
+    Common::TickerId ticker_id_ = Common::TickerId_INVALID;
+    Common::Qty qty_ = Common::Qty_INVALID;
+    MarketUpdateType type_ = MarketUpdateType::INVALID;
+    Common::Side side_ = Common::Side::INVALID;
 
     DepthSnapshot depth_snapshot_{};
+
+    Common::PerformanceTrace trace_{};
 
     auto toString() const -> std::string {
         std::stringstream stream;

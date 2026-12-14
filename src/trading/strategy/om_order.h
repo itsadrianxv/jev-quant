@@ -33,11 +33,12 @@ inline auto omOrderStateToString(OMOrderState state) -> std::string {
 }
 
 struct OMOrder {
-    Common::TickerId ticker_id_ = Common::TickerId_INVALID;
+    // Packed to 32 bytes (was 40) so per-ticker BUY/SELL orders share cache lines.
     Common::OrderId order_id_ = Common::OrderId_INVALID;
-    Common::Side side_ = Common::Side::INVALID;
     Common::Price price_ = Common::Price_INVALID;
+    Common::TickerId ticker_id_ = Common::TickerId_INVALID;
     Common::Qty qty_ = Common::Qty_INVALID;
+    Common::Side side_ = Common::Side::INVALID;
     Common::OrderType order_type_ = Common::OrderType::INVALID;
     Common::OrderOffset offset_ = Common::OrderOffset::INVALID;
     OMOrderState order_state_ = OMOrderState::INVALID;

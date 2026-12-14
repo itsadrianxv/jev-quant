@@ -12,19 +12,19 @@
 namespace Trading {
 
 struct PositionState {
-    std::int32_t net_position_ = 0;
-    Common::Qty today_qty_ = 0;
-    Common::Qty yesterday_qty_ = 0;
     Common::Price average_entry_price_ = Common::Price_INVALID;
     double realized_pnl_ = 0.0;
     double unrealized_pnl_ = 0.0;
+    std::int32_t net_position_ = 0;
+    Common::Qty today_qty_ = 0;
+    Common::Qty yesterday_qty_ = 0;
 };
 
 struct WorkingOrderState {
     Common::OrderId order_id_ = Common::OrderId_INVALID;
-    Common::Side side_ = Common::Side::INVALID;
     Common::Price price_ = Common::Price_INVALID;
     Common::Qty qty_ = Common::Qty_INVALID;
+    Common::Side side_ = Common::Side::INVALID;
     Common::OrderType order_type_ = Common::OrderType::INVALID;
     Common::OrderOffset offset_ = Common::OrderOffset::INVALID;
     OMOrderState state_ = OMOrderState::INVALID;
@@ -43,17 +43,17 @@ struct RiskState {
 };
 
 struct JevEvaluationState {
-    Common::PerformanceTrace trace_{};
-    double price_scale_ = 1.0;
-    bool pnl_before_fees_ = false;
     std::uint64_t evaluation_id_ = 0;
+    double price_scale_ = 1.0;
     Common::TickerId ticker_id_ = Common::TickerId_INVALID;
-    Exchange::DepthSnapshot depth_snapshot_{};
+    bool pnl_before_fees_ = false;
     MarketFeatures market_features_{};
     PositionState position_{};
     std::array<WorkingOrderState, 2> working_orders_{};
     AccountState account_{};
     RiskState risk_{};
+    Exchange::DepthSnapshot depth_snapshot_{};
+    Common::PerformanceTrace trace_{};
 };
 
 enum class JevBias : std::uint8_t {
@@ -70,20 +70,19 @@ enum class JevIntent : std::uint8_t {
 };
 
 struct JevDecision {
+    // Hot 64-byte decision payload fits on cache line 0; optional trace follows (144B vs 160B).
     std::uint64_t evaluation_id_ = 0;
-
-    Common::PerformanceTrace trace_{};
-
-    Common::TickerId ticker_id_ = Common::TickerId_INVALID;
-    JevBias bias_ = JevBias::INVALID;
-    JevIntent intent_ = JevIntent::INVALID;
-
     double long_probability_ = 0.0;
     double short_probability_ = 0.0;
     double open_probability_ = 0.0;
     double close_probability_ = 0.0;
     double hold_probability_ = 0.0;
     double confidence_ = 0.0;
+    Common::TickerId ticker_id_ = Common::TickerId_INVALID;
+    JevBias bias_ = JevBias::INVALID;
+    JevIntent intent_ = JevIntent::INVALID;
+
+    Common::PerformanceTrace trace_{};
 };
 
 using JevDecisionLFQueue = Common::LFQueue<JevDecision>;

@@ -73,6 +73,17 @@ class TradeEngine final {
     /// Send a request to the OrderGateway queue.
     auto sendClientRequest(const Exchange::ClientRequest& request) -> void;
 
+    /// Populate and enqueue an order request directly into the outgoing LFQueue slot.
+    auto sendOrderRequest(Exchange::ClientRequestType type,
+                          Common::ClientId client_id,
+                          Common::TickerId ticker_id,
+                          Common::OrderId order_id,
+                          Common::Side side,
+                          Common::Price price,
+                          Common::Qty qty,
+                          Common::OrderType order_type,
+                          Common::OrderOffset offset) -> void;
+
     auto registerEvaluation(Common::TickerId ticker_id,
                                                     std::uint64_t evaluation_id) -> void;
 
@@ -95,21 +106,38 @@ class TradeEngine final {
     auto enableSimexConstraints() noexcept -> void { simex_constraints_ = true; }
 
     // Configure before start; mailbox updates are safe from the venue thread.
-    void enableSingleOrderVenue() noexcept { single_order_venue_ = true; simex_constraints_ = true; venue_ready_ = false; }
+    void enableSingleOrderVenue() noexcept {
+        single_order_venue_ = true;
+        simex_constraints_ = true;
+        venue_ready_.store(false, std::memory_order_release);
+    }
     void updateVenueState(bool ready, AccountState account, double multiplier) {
-        std::scoped_lock lock(venue_mutex_);
-        venue_account_ = account;
-        venue_multiplier_ = multiplier;
-        venue_ready_.store(ready);
-        if (!ready) for (auto& id : latest_evaluation_ids_) id.store(0);
+        std::scoped_lock lock(venue_write_mutex_);
+        const auto seq = venue_seq_.load(std::memory_order_relaxed);
+        venue_seq_.store(seq + 1, std::memory_order_release);
+        venue_available_margin_.store(account.available_margin_, std::memory_order_relaxed);
+        venue_used_margin_.store(account.used_margin_, std::memory_order_relaxed);
+        venue_equity_.store(account.equity_, std::memory_order_relaxed);
+        venue_multiplier_.store(multiplier, std::memory_order_relaxed);
+        venue_seq_.store(seq + 2, std::memory_order_release);
+        venue_ready_.store(ready, std::memory_order_release);
+        if (!ready) {
+            for (auto& id : latest_evaluation_ids_) {
+                id.store(0, std::memory_order_release);
+            }
+        }
     }
     void disableVenueTrading() noexcept {
-        venue_ready_.store(false);
-        for (auto& id : latest_evaluation_ids_) id.store(0);
+        venue_ready_.store(false, std::memory_order_release);
+        for (auto& id : latest_evaluation_ids_) {
+            id.store(0, std::memory_order_release);
+        }
     }
 
     [[nodiscard]] auto acceptsEvaluation(const JevEvaluationState& state) const noexcept -> bool {
-        return (!single_order_venue_ || venue_ready_.load()) && state.ticker_id_ < latest_evaluation_ids_.size() && state.evaluation_id_ != 0 &&
+        return (!single_order_venue_ || venue_ready_.load(std::memory_order_acquire)) &&
+               state.ticker_id_ < latest_evaluation_ids_.size() &&
+               state.evaluation_id_ != 0 &&
                latest_evaluation_ids_[state.ticker_id_].load(std::memory_order_acquire) == state.evaluation_id_;
     }
 
@@ -142,10 +170,9 @@ class TradeEngine final {
         return running_.load(std::memory_order_acquire);
     }
 
-    ClientResponseHandler onClientResponse = [](const Exchange::ClientResponse&) {};
-    MarketUpdateHandler onMarketUpdate =
-            [](const Exchange::MarketUpdate&, const MarketOrderBook&) {};
-    JevDecisionHandler onJevDecision = [](const JevDecision&) {};
+    ClientResponseHandler onClientResponse;
+    MarketUpdateHandler onMarketUpdate;
+    JevDecisionHandler onJevDecision;
 
   private:
     static auto defaultRiskLimits() -> RiskLimits;
@@ -159,8 +186,14 @@ class TradeEngine final {
     auto handleMarketUpdate(const Exchange::MarketUpdate& update,
                                                     const MarketOrderBook& book) -> void;
     auto handleJevDecision(const JevDecision& decision) -> void;
-    auto recordDecisionDrop(std::string_view event, const JevDecision& decision)
-            -> void;
+    [[gnu::noinline, gnu::cold]] auto recordDecisionDrop(std::string_view event,
+                                                         const JevDecision& decision) -> void;
+    auto buildJevEvaluationStateInto(JevEvaluationState& state,
+                                     Common::TickerId ticker_id,
+                                     std::uint64_t evaluation_id,
+                                     std::uint64_t now_ns) const -> void;
+    auto readVenueSnapshot(AccountState& account, double& multiplier) const noexcept -> void;
+    auto finalizeOutgoingRequest(Exchange::ClientRequest* slot) -> void;
 
     Measurement* measurement_ = nullptr;
     CallgrindProfiler* profiler_ = nullptr;
@@ -195,10 +228,15 @@ class TradeEngine final {
     bool verbose_market_data_ = false;
     bool simex_constraints_ = false;
     bool single_order_venue_ = false;
-    std::atomic<bool> venue_ready_{true};
-    mutable std::mutex venue_mutex_;
-    AccountState venue_account_{};
-    double venue_multiplier_ = 1.0;
+
+    // Cross-thread venue mailbox isolated on its own cache line (lock-free SeqLock reads).
+    alignas(64) std::atomic<bool> venue_ready_{true};
+    std::atomic<std::uint64_t> venue_seq_{0};
+    std::atomic<double> venue_available_margin_{0.0};
+    std::atomic<double> venue_used_margin_{0.0};
+    std::atomic<double> venue_equity_{0.0};
+    std::atomic<double> venue_multiplier_{1.0};
+    mutable std::mutex venue_write_mutex_;
 };
 
 }  // namespace Trading

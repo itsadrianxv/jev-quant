@@ -9,7 +9,13 @@ namespace Trading {
 // Preallocate sample storage and validate capture limits.
 Measurement::Measurement(std::size_t capacity, std::uint64_t window_ns,
                          std::uint64_t grace_ns)
-    : samples_(capacity), window_ns_(window_ns), grace_ns_(grace_ns) {
+    : window_ns_(window_ns),
+      grace_ns_(grace_ns),
+      window_plus_grace_ns_(
+          window_ns <= std::numeric_limits<std::uint64_t>::max() - grace_ns
+              ? window_ns + grace_ns
+              : 0),
+      samples_(capacity) {
     if (!capacity || !window_ns || !grace_ns ||
         window_ns > std::numeric_limits<std::uint64_t>::max() - grace_ns)
         throw std::invalid_argument("Invalid performance capture bounds");
@@ -19,38 +25,6 @@ void Measurement::startCapture(std::uint64_t now) {
     std::uint64_t expected = 0;
     if (!now || !start_.compare_exchange_strong(expected, now))
         throw std::logic_error("Performance capture can only be armed once");
-}
-// Check whether the timestamp falls within the new-sample window and before any explicit stop.
-bool Measurement::isWithinAdmissionWindow(std::uint64_t now) const noexcept {
-    const auto start = start_.load(std::memory_order_acquire);
-    const auto end = end_.load(std::memory_order_acquire);
-    return start && (!end || now < end) && now >= start && now - start < window_ns_;
-}
-// Check whether the timestamp falls within the capture window plus grace period and before any explicit stop.
-bool Measurement::isWithinCollectionWindow(std::uint64_t now) const noexcept {
-    const auto start = start_.load(std::memory_order_acquire);
-    const auto end = end_.load(std::memory_order_acquire);
-    return start && (!end || now < end) && now >= start && now - start < window_ns_ + grace_ns_;
-}
-// Assign t1 and a source ID to an admitted market event, or return an empty trace.
-Common::PerformanceTrace Measurement::createTrace(std::uint64_t now) noexcept {
-    Common::PerformanceTrace trace;
-    if (isWithinAdmissionWindow(now)) { trace.t[0] = now; trace.source_id = ++next_source_; }
-    return trace;
-}
-// Validate and store a successful submission's trace, counting overflow when storage is full.
-void Measurement::recordTrace(const Exchange::ClientRequest& request, int result) noexcept {
-    const auto& trace = request.trace_;
-    if (result || !isWithinCollectionWindow(trace.t[7])) return;
-    const bool cancel = request.type_ == Exchange::ClientRequestType::CANCEL;
-    if (!cancel && (request.type_ != Exchange::ClientRequestType::NEW ||
-                    !trace.source_id || !trace.evaluation_id || !isWithinAdmissionWindow(trace.t[0]))) return;
-    const std::size_t first = cancel ? 4 : 0;
-    if (cancel && !isWithinAdmissionWindow(trace.t[4])) return;
-    for (std::size_t i = first; i < 8; ++i)
-        if (!trace.t[i] || (i > first && trace.t[i] < trace.t[i-1])) return;
-    if (size_ == samples_.size()) { ++overflow_; return; }
-    samples_[size_++] = {trace, request.order_id_, request.ticker_id_, request.type_, request.offset_};
 }
 // Export samples and capture metadata after workers join, refusing to overwrite existing output files.
 void Measurement::exportTrace(const std::string& directory, bool healthy, std::uint64_t failures) const {
