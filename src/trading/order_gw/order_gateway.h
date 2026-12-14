@@ -49,11 +49,34 @@ class OrderGateway final {
                                                         const Exchange::ClientResponse& response) -> void;
 
     void setRequestHandler(RequestHandler handler) {
+        request_fn_ = nullptr;
+        request_ctx_ = nullptr;
         request_handler_ = std::move(handler);
     }
 
+    /// Low-overhead raw function pointer alternative to setRequestHandler().
+    /// Receives a mutable reference to the queue slot exclusively owned by the
+    /// gateway thread until processPending() advances the read index.
+    void setRequestCallback(void (*fn)(void*, std::size_t, Exchange::ClientRequest&),
+                            void* ctx) noexcept {
+        request_handler_ = {};
+        request_fn_ = fn;
+        request_ctx_ = ctx;
+    }
+
     // Optional transport work owned by the gateway thread. Install before start.
-    void setPollHandler(std::function<void()> handler) { poll_handler_ = std::move(handler); }
+    void setPollHandler(std::function<void()> handler) {
+        poll_fn_ = nullptr;
+        poll_ctx_ = nullptr;
+        poll_handler_ = std::move(handler);
+    }
+
+    /// Low-overhead raw function pointer alternative to setPollHandler().
+    void setPollCallback(void (*fn)(void*), void* ctx) noexcept {
+        poll_handler_ = {};
+        poll_fn_ = fn;
+        poll_ctx_ = ctx;
+    }
 
     [[nodiscard]] auto running() const noexcept -> bool {
         return running_.load(std::memory_order_acquire);
@@ -79,7 +102,11 @@ class OrderGateway final {
     Exchange::ClientRequestLFQueue* outgoing_requests_ = nullptr;
     Exchange::ClientResponseLFQueue* incoming_responses_ = nullptr;
     RequestHandler request_handler_;
+    void (*request_fn_)(void*, std::size_t, Exchange::ClientRequest&) = nullptr;
+    void* request_ctx_ = nullptr;
     std::function<void()> poll_handler_;
+    void (*poll_fn_)(void*) = nullptr;
+    void* poll_ctx_ = nullptr;
     std::atomic<bool> running_{false};
     std::jthread worker_;
     std::optional<Common::AsyncLogger::ProducerHandle> log_handle_;

@@ -111,24 +111,17 @@ auto OrderManager::newOrder(OMOrder& order, Common::TickerId ticker_id,
         return;
     }
 
-    Exchange::ClientRequest request;
-    request.type_ = Exchange::ClientRequestType::NEW;
-    request.client_id_ = client_id_;
-    request.ticker_id_ = ticker_id;
-    request.order_id_ = next_order_id_;
-    request.side_ = side;
-    request.price_ = price;
-    request.qty_ = qty;
-    request.order_type_ = Common::OrderType::LIMIT;
-    request.offset_ = offset;
-    trade_engine_->sendClientRequest(request);
+    const auto order_id = next_order_id_;
+    trade_engine_->sendOrderRequest(Exchange::ClientRequestType::NEW, client_id_,
+                                    ticker_id, order_id, side, price, qty,
+                                    Common::OrderType::LIMIT, offset);
 
     order.ticker_id_ = ticker_id;
-    order.order_id_ = next_order_id_;
+    order.order_id_ = order_id;
     order.side_ = side;
     order.price_ = price;
     order.qty_ = qty;
-    order.order_type_ = request.order_type_;
+    order.order_type_ = Common::OrderType::LIMIT;
     order.offset_ = offset;
     order.order_state_ = OMOrderState::PENDING_NEW;
     ++next_order_id_;
@@ -139,17 +132,10 @@ auto OrderManager::cancelOrder(OMOrder& order) -> void {
         return;
     }
 
-    Exchange::ClientRequest request;
-    request.type_ = Exchange::ClientRequestType::CANCEL;
-    request.client_id_ = client_id_;
-    request.ticker_id_ = order.ticker_id_;
-    request.order_id_ = order.order_id_;
-    request.side_ = order.side_;
-    request.price_ = order.price_;
-    request.qty_ = order.qty_;
-    request.order_type_ = order.order_type_;
-    request.offset_ = order.offset_;
-    trade_engine_->sendClientRequest(request);
+    trade_engine_->sendOrderRequest(Exchange::ClientRequestType::CANCEL, client_id_,
+                                    order.ticker_id_, order.order_id_, order.side_,
+                                    order.price_, order.qty_, order.order_type_,
+                                    order.offset_);
     order.order_state_ = OMOrderState::PENDING_CANCEL;
 }
 

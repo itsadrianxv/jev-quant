@@ -31,10 +31,13 @@ void CallgrindProfiler::stopCapture(std::uint64_t now) noexcept {
 
 // Create a disabled or enabled RAII collection guard for the current engine event.
 CallgrindProfiler::Scope CallgrindProfiler::collect() noexcept {
+    if (UNLIKELY(!started_.load(std::memory_order_acquire))) {
+        return Scope(false);
+    }
     const auto now = Common::nowSteadyNs();
     const auto start = start_.load(std::memory_order_acquire);
     const auto end = end_.load(std::memory_order_acquire);
-    return Scope(started_.load(std::memory_order_acquire) && start && end && now >= start && now < end);
+    return Scope(start && end && now >= start && now < end);
 }
 
 // Collect instructions for one market event while the profiling window is open.
@@ -47,19 +50,10 @@ CallgrindProfiler::Scope CallgrindProfiler::collectDecision() noexcept {
     return collect();
 }
 
-// Toggle collection when an eligible scope begins.
-CallgrindProfiler::Scope::Scope(bool enabled) noexcept : enabled_(enabled) {
+// Toggle Callgrind collection state when an eligible scope begins or ends.
+void CallgrindProfiler::Scope::toggleCollect() noexcept {
 #ifdef JEV_HAVE_CALLGRIND
-    if (enabled_) CALLGRIND_TOGGLE_COLLECT;
-#else
-    (void)enabled_;
-#endif
-}
-
-// Restore the previous Callgrind collection state when the scope ends.
-CallgrindProfiler::Scope::~Scope() {
-#ifdef JEV_HAVE_CALLGRIND
-    if (enabled_) CALLGRIND_TOGGLE_COLLECT;
+    CALLGRIND_TOGGLE_COLLECT;
 #endif
 }
 

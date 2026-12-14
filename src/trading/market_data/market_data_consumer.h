@@ -2,13 +2,17 @@
 
 #include <atomic>
 #include <cstddef>
+#include <exception>
 #include <functional>
 #include <optional>
+#include <stdexcept>
 #include <thread>
 #include <utility>
 
 #include "common/async_logger.h"
 #include "common/lf_queue.h"
+#include "common/macros.h"
+#include "common/time_utils.h"
 #include "common/types.h"
 #include "exchange/market_data/market_update.h"
 
@@ -39,8 +43,42 @@ class MarketDataConsumer final {
     auto stop() noexcept -> void;
     /// Configure before start, or clear after stop, on the lifecycle owner thread.
     auto setPollHandler(std::function<void()> handler) -> void;
+    /// Low-overhead raw function pointer alternative to setPollHandler().
+    auto setPollCallback(void (*fn)(void*), void* ctx) -> void;
 
     auto publishMarketUpdate(const Exchange::MarketUpdate& update) -> void;
+
+    /// Populate and publish a MarketUpdate directly inside the outgoing LFQueue slot,
+    /// avoiding a 320-byte stack construction and copy on every depth tick.
+    template <typename PopulateFn>
+    auto publishMarketUpdateInPlace(PopulateFn&& populate) -> void {
+        if (UNLIKELY(market_updates_ == nullptr)) {
+            throw std::logic_error("MarketDataConsumer queue is null");
+        }
+        if (UNLIKELY(log_handle_.has_value() && !logging_started_)) {
+            ensureLoggingStarted();
+        }
+        auto* slot = market_updates_->tryGetNextToWriteTo();
+        if (UNLIKELY(slot == nullptr)) {
+            std::terminate();
+        }
+        populate(*slot);
+        if (UNLIKELY(slot->trace_.source_id != 0)) {
+            slot->trace_.t[2] = Common::nowSteadyNs();
+        }
+        const auto ticker_id = slot->ticker_id_;
+        market_updates_->updateWriteIndex();
+        ++local_receive_seq_num_;
+        if (UNLIKELY(log_handle_.has_value() && verbose_market_data_)) {
+            log_handle_->logFixed(Common::LogLevel::DEBUG,
+                                  [&](auto& out) {
+                                      out.append("event=market_update_published client_id=")
+                                              .append(client_id_)
+                                              .append(" ticker_id=")
+                                              .append(ticker_id);
+                                  });
+        }
+    }
 
     /// Accept a venue sequence when the transport supplies one.
     auto publishSequencedMarketUpdate(std::size_t seq_num,
@@ -72,6 +110,8 @@ class MarketDataConsumer final {
     std::atomic<bool> running_{false};
     bool started_ = false;
     std::function<void()> poll_handler_;
+    void (*poll_fn_)(void*) = nullptr;
+    void* poll_ctx_ = nullptr;
     std::size_t local_receive_seq_num_ = 0;
     std::size_t next_expected_venue_seq_num_ = 1;
     std::optional<Common::AsyncLogger::ProducerHandle> log_handle_;

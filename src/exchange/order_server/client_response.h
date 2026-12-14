@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <sstream>
 #include <string>
+#include <string_view>
 
 #include "common/lf_queue.h"
 #include "common/types.h"
@@ -18,7 +19,8 @@ enum class ClientResponseType : std::uint8_t {
     REJECTED = 5,
 };
 
-inline auto clientResponseTypeToString(ClientResponseType type) -> std::string {
+[[nodiscard]] constexpr auto clientResponseTypeName(ClientResponseType type) noexcept
+        -> std::string_view {
     switch (type) {
         case ClientResponseType::INVALID:
             return "INVALID";
@@ -36,17 +38,21 @@ inline auto clientResponseTypeToString(ClientResponseType type) -> std::string {
     return "UNKNOWN";
 }
 
-struct ClientResponse {
-    ClientResponseType type_ = ClientResponseType::INVALID;
+inline auto clientResponseTypeToString(ClientResponseType type) -> std::string {
+    return std::string(clientResponseTypeName(type));
+}
 
-    Common::ClientId client_id_ = Common::ClientId_INVALID;
-    Common::TickerId ticker_id_ = Common::TickerId_INVALID;
+struct ClientResponse {
+    // Ordered by descending alignment to eliminate internal padding (48 bytes vs 64).
     Common::OrderId client_order_id_ = Common::OrderId_INVALID;
     Common::OrderId venue_order_id_ = Common::OrderId_INVALID;
-    Common::Side side_ = Common::Side::INVALID;
     Common::Price price_ = Common::Price_INVALID;
+    Common::ClientId client_id_ = Common::ClientId_INVALID;
+    Common::TickerId ticker_id_ = Common::TickerId_INVALID;
     Common::Qty exec_qty_ = Common::Qty_INVALID;
     Common::Qty leaves_qty_ = Common::Qty_INVALID;
+    ClientResponseType type_ = ClientResponseType::INVALID;
+    Common::Side side_ = Common::Side::INVALID;
     Common::OrderType order_type_ = Common::OrderType::INVALID;
     Common::OrderOffset offset_ = Common::OrderOffset::INVALID;
 

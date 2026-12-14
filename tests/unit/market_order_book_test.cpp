@@ -583,4 +583,51 @@ TEST(MarketOrderBookTest, ErasingAMiddleCollidingLevelKeepsProbeChainLevelsReach
     EXPECT_EQ(4097, book.getBBO()->bid_price_);
 }
 
+// Alternating split and heavy-erase churn must rebalance leaves (borrow/merge)
+// so FlatLevelSide never exhausts its leaf pool while live levels stay within
+// capacity.
+TEST(MarketOrderBookTest, FlatLevelSideRebalancesUnderAlternatingSplitAndEraseChurn) {
+    Common::FlatLevelSide<Price, Qty, 256, true> bids;
+    Common::FlatLevelSide<Price, Qty, 256, false> asks;
+
+    // Insert 256 spaced prices so every leaf is populated, then repeatedly erase
+    // alternating ranges (leaving leaves below half capacity next to full leaves)
+    // and re-insert split triggers without ever exhausting the leaf pool.
+    for (int round = 0; round < 4; ++round) {
+        for (int i = 0; i < 256; ++i) {
+            const Price p = static_cast<Price>((i + 1) * 10 + round);
+            ASSERT_TRUE(bids.setQty(p, 1));
+            ASSERT_TRUE(asks.setQty(p, 1));
+        }
+        EXPECT_EQ(256u, bids.size());
+        EXPECT_EQ(256u, asks.size());
+
+        // Erase 15 of every 16 entries in odd 32-element bands to trigger borrows/merges.
+        for (int band = 1; band < 8; band += 2) {
+            for (int j = 0; j < 31; ++j) {
+                const int idx = band * 32 + j;
+                const Price p = static_cast<Price>((idx + 1) * 10 + round);
+                bids.erase(p);
+                asks.erase(p);
+            }
+        }
+        // Re-insert into even bands to force leaf splits up to full capacity again.
+        int inserted = 0;
+        for (int band = 0; band < 8 && bids.size() < 256; band += 2) {
+            for (int j = 0; j < 32 && bids.size() < 256; ++j) {
+                const Price p = static_cast<Price>((band * 32 + j + 1) * 10 + round + 5);
+                if (!bids.contains(p)) {
+                    ASSERT_TRUE(bids.setQty(p, 2));
+                    ASSERT_TRUE(asks.setQty(p, 2));
+                    ++inserted;
+                }
+            }
+        }
+        EXPECT_GT(inserted, 0);
+        EXPECT_EQ(bids.size(), asks.size());
+        bids.clear();
+        asks.clear();
+    }
+}
+
 }  // namespace

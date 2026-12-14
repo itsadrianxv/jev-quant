@@ -99,8 +99,13 @@ struct PositionInfo {
         total_pnl_ = realized_pnl_ + unrealized_pnl_;
     }
 
-    auto updateBBO(const BBO* bbo) -> void {
+    auto updateBBO(const BBO* bbo) noexcept -> void {
         bbo_ = bbo;
+        if (position_ == 0) {
+            unrealized_pnl_ = 0.0;
+            total_pnl_ = realized_pnl_;
+            return;
+        }
         recalculateUnrealizedPnl();
         total_pnl_ = realized_pnl_ + unrealized_pnl_;
     }
@@ -167,7 +172,7 @@ struct PositionInfo {
         return closed;
     }
 
-    auto recalculateUnrealizedPnl() -> void {
+    auto recalculateUnrealizedPnl() noexcept -> void {
         if (position_ == 0 || bbo_ == nullptr ||
                 bbo_->bid_price_ == Common::Price_INVALID ||
                 bbo_->ask_price_ == Common::Price_INVALID) {
@@ -177,16 +182,14 @@ struct PositionInfo {
 
         const auto mid_price =
                 (static_cast<double>(bbo_->bid_price_) +
-                  static_cast<double>(bbo_->ask_price_)) /
-                2.0;
-        double cost = 0.0;
-        for (const auto& position_day : position_days_) {
-            cost += position_day.open_vwap_ * position_day.qty_;
-        }
-        const auto average_price = cost / static_cast<double>(std::abs(position_));
-        unrealized_pnl_ = position_ > 0
-                                                    ? (mid_price - average_price) * std::abs(position_)
-                                                    : (average_price - mid_price) * std::abs(position_);
+                 static_cast<double>(bbo_->ask_price_)) * 0.5;
+        static_assert(static_cast<std::size_t>(Common::PositionDay::MAX) == 2,
+                      "PositionInfo unrolled PnL assumes TODAY/YESTERDAY only");
+        const auto cost =
+                position_days_[0].open_vwap_ * static_cast<double>(position_days_[0].qty_) +
+                position_days_[1].open_vwap_ * static_cast<double>(position_days_[1].qty_);
+        const auto mark = mid_price * static_cast<double>(std::abs(position_));
+        unrealized_pnl_ = position_ > 0 ? (mark - cost) : (cost - mark);
     }
 };
 

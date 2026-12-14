@@ -46,10 +46,15 @@ class Native final : public Transport {
         void OnRspSubMarketData(CThostFtdcSpecificInstrumentField*,CThostFtdcRspInfoField* e,int id,bool last) override { owner.emit(owner.market_sink_,Kind::Subscription,e,id,last); }
         void OnRtnDepthMarketData(CThostFtdcDepthMarketDataField* p) override {
             const auto now = owner.config_.measurement ? Common::nowSteadyNs() : 0;
-            Event event{Kind::Depth, 0, 0, true, {}};
-            if (owner.config_.measurement) event.trace = owner.config_.measurement->createTrace(now);
+            Common::PerformanceTrace trace{};
+            if (owner.config_.measurement) trace = owner.config_.measurement->createTrace(now);
+            if (LIKELY(p != nullptr && static_cast<bool>(owner.depth_sink_))) {
+                owner.depth_sink_(*p, trace);
+                return;
+            }
+            Event event{Kind::Depth, 0, 0, true, {}, trace};
             if (p) event.payload = *p;
-            owner.market_sink_(std::move(event));
+            owner.market_sink_(event);
         }
         void OnRspError(CThostFtdcRspInfoField* e,int id,bool last) override { owner.emit(owner.market_sink_,Kind::Error,e,id,last); }
     } market_spi_{*this};
@@ -57,16 +62,19 @@ class Native final : public Transport {
     CThostFtdcMdApi* market_ = nullptr;
     SimNowConfig config_;
     Sink trader_sink_, market_sink_;
+    DepthSink depth_sink_;
     void emit(Sink& sink,Kind kind,CThostFtdcRspInfoField* e=nullptr,int id=0,bool last=true,int error=0) {
-        sink({kind,id,e ? e->ErrorID : error,last,{}});
+        Event event{kind,id,e ? e->ErrorID : error,last,{}};
+        sink(event);
     }
     template<class T> void data(Sink& sink,Kind kind,T* p,CThostFtdcRspInfoField* e=nullptr,int id=0,bool last=true) {
         Event event{kind,id,e ? e->ErrorID : 0,last,{}};
         if(p) event.payload=*p;
-        sink(std::move(event));
+        sink(event);
     }
   public:
     ~Native() override { stop(); }
+    void setDepthSink(DepthSink sink) override { depth_sink_ = std::move(sink); }
     void start(const SimNowConfig& c,Sink trader,Sink market) override {
         config_=c; trader_sink_=std::move(trader); market_sink_=std::move(market);
         const auto td=c.flow_directory+"/trader/", md=c.flow_directory+"/market/";

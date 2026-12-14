@@ -1,10 +1,14 @@
 #include "trade_engine.h"
 
-#include <exception>
 #include <algorithm>
-#include <stdexcept>
+#include <exception>
 #include <sstream>
+#include <stdexcept>
+#if defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+#endif
 
+#include "common/macros.h"
 #include "common/time_utils.h"
 
 namespace Trading {
@@ -34,7 +38,7 @@ TradeEngine::TradeEngine(
         ticker_order_books_[ticker_id] =
                 std::make_unique<MarketOrderBook>(ticker_id);
     }
-    next_jev_evaluation_at_ = std::chrono::steady_clock::now();
+    next_jev_evaluation_at_ns_ = Common::nowSteadyNs();
 }
 
 TradeEngine::TradeEngine(
@@ -75,8 +79,32 @@ auto TradeEngine::run() -> void {
             out.append("event=component_started client_id=").append(client_id_);
         });
     }
+    std::uint32_t idle_spins = 0;
     while (running()) {
-        processPending();
+        // Check queue fronts inline before entering out-of-line handlers so
+        // empty spin iterations incur zero call-frame overhead.
+        bool processed = false;
+        if (UNLIKELY(incoming_responses_->getNextToRead() != nullptr)) {
+            processed = processClientResponses() || processed;
+        }
+        if (UNLIKELY(incoming_market_updates_->getNextToRead() != nullptr)) {
+            processed = processMarketUpdates() || processed;
+        }
+        if (UNLIKELY(incoming_jev_decisions_->getNextToRead() != nullptr)) {
+            processed = processJevDecisions() || processed;
+        }
+        if (UNLIKELY(outgoing_jev_evaluations_ != nullptr)) {
+            processed = scheduleJevEvaluation() || processed;
+        }
+        if (processed) {
+            idle_spins = 0;
+        } else if (idle_spins < 256U) {
+            ++idle_spins;
+        } else {
+#if defined(__x86_64__) || defined(_M_X64)
+            _mm_pause();
+#endif
+        }
     }
     if (log_handle_) {
         log_handle_->logFixed(Common::LogLevel::INFO, [this](auto& out) {
@@ -126,14 +154,15 @@ auto TradeEngine::processClientResponses() -> bool {
 auto TradeEngine::processMarketUpdates() -> bool {
     bool processed = false;
     while (const auto* update = incoming_market_updates_->getNextToRead()) {
-        const auto received_ns = measurement_ ? Common::nowSteadyNs() : 0;
-        if (update->ticker_id_ >= ticker_order_books_.size()) {
+        const auto received_ns = UNLIKELY(measurement_ != nullptr) ? Common::nowSteadyNs() : 0;
+        if (UNLIKELY(update->ticker_id_ >= ticker_order_books_.size())) {
             std::terminate();
         }
 
-        auto& book = *ticker_order_books_.at(update->ticker_id_);
-        if (log_handle_ && (verbose_market_data_ ||
-                            update->type_ == Exchange::MarketUpdateType::DEPTH_SNAPSHOT)) {
+        auto& book = *ticker_order_books_[update->ticker_id_];
+        if (UNLIKELY(log_handle_.has_value() &&
+                     (verbose_market_data_ ||
+                      update->type_ == Exchange::MarketUpdateType::DEPTH_SNAPSHOT))) {
             log_handle_->logFixed(Common::LogLevel::DEBUG,
                                   [&](auto& out) {
                                       out.append("event=market_update_consumed client_id=")
@@ -142,11 +171,15 @@ auto TradeEngine::processMarketUpdates() -> bool {
                                               .append(update->ticker_id_);
                                   });
         }
-        latest_traces_[update->ticker_id_] = update->trace_;
-        if (latest_traces_[update->ticker_id_].source_id)
-            latest_traces_[update->ticker_id_].t[3] = received_ns;
+        if (UNLIKELY(measurement_ != nullptr)) {
+            latest_traces_[update->ticker_id_] = update->trace_;
+            if (latest_traces_[update->ticker_id_].source_id) {
+                latest_traces_[update->ticker_id_].t[3] = received_ns;
+            }
+        }
         {
-            auto scope = profiler_ ? profiler_->collectMarket() : CallgrindProfiler::Scope(false);
+            auto scope = UNLIKELY(profiler_ != nullptr) ? profiler_->collectMarket()
+                                                        : CallgrindProfiler::Scope(false);
             book.onMarketUpdate(*update);
             handleMarketUpdate(*update, book);
         }
@@ -168,12 +201,17 @@ auto TradeEngine::processJevDecisions() -> bool {
                                               .append(decision->evaluation_id_);
                                   });
         }
-        decision_trace_ = decision->trace_;
+        if (UNLIKELY(measurement_ != nullptr)) {
+            decision_trace_ = decision->trace_;
+        }
         {
-            auto scope = profiler_ ? profiler_->collectDecision() : CallgrindProfiler::Scope(false);
+            auto scope = UNLIKELY(profiler_ != nullptr) ? profiler_->collectDecision()
+                                                        : CallgrindProfiler::Scope(false);
             handleJevDecision(*decision);
         }
-        decision_trace_ = {};
+        if (UNLIKELY(measurement_ != nullptr)) {
+            decision_trace_ = {};
+        }
         incoming_jev_decisions_->updateReadIndex();
         processed = true;
     }
@@ -182,44 +220,55 @@ auto TradeEngine::processJevDecisions() -> bool {
 
 auto TradeEngine::handleClientResponse(
         const Exchange::ClientResponse& response) -> void {
-    if (response.ticker_id_ >= Common::ME_MAX_TICKERS) {
+    if (UNLIKELY(response.ticker_id_ >= Common::ME_MAX_TICKERS)) {
         return;
     }
     if (response.type_ == Exchange::ClientResponseType::FILLED) {
-        const auto expected_position = static_cast<std::int64_t>(position_keeper_.getPositionInfo(response.ticker_id_).position_) +
-                Common::sideToValue(response.side_) * static_cast<std::int64_t>(response.exec_qty_);
+        const auto expected_position =
+                static_cast<std::int64_t>(
+                        position_keeper_.getPositionInfo(response.ticker_id_).position_) +
+                Common::sideToValue(response.side_) *
+                        static_cast<std::int64_t>(response.exec_qty_);
         position_keeper_.onClientResponse(response);
         if (simex_constraints_) {
             const auto& position = position_keeper_.getPositionInfo(response.ticker_id_);
-            if (position.position_ != expected_position ||
-                static_cast<std::uint64_t>(position.todayQty()) + position.yesterdayQty() !=
-                    static_cast<std::uint64_t>(std::abs(expected_position)))
+            if (UNLIKELY(position.position_ != expected_position ||
+                         static_cast<std::uint64_t>(position.todayQty()) +
+                                         position.yesterdayQty() !=
+                                 static_cast<std::uint64_t>(std::abs(expected_position)))) {
                 throw std::logic_error("Simex execution and participant position disagree");
+            }
         }
     }
     order_manager_.onOrderUpdate(response);
-    onClientResponse(response);
+    if (UNLIKELY(static_cast<bool>(onClientResponse))) {
+        onClientResponse(response);
+    }
 }
 
 auto TradeEngine::handleMarketUpdate(const Exchange::MarketUpdate& update,
                                                                           const MarketOrderBook& book) -> void {
-    position_keeper_.updateBBO(update.ticker_id_, book.getBBO());
-    feature_engines_.at(update.ticker_id_).onMarketUpdate(book);
-    if (!feature_engines_.at(update.ticker_id_).features().valid_) {
-        latest_evaluation_ids_.at(update.ticker_id_).store(0, std::memory_order_release);
+    const auto ticker_id = update.ticker_id_;
+    position_keeper_.updateBBO(ticker_id, book.getBBO());
+    auto& fe = feature_engines_[ticker_id];
+    fe.onMarketUpdate(book);
+    if (UNLIKELY(!fe.features().valid_)) {
+        latest_evaluation_ids_[ticker_id].store(0, std::memory_order_release);
     }
-    onMarketUpdate(update, book);
+    if (UNLIKELY(static_cast<bool>(onMarketUpdate))) {
+        onMarketUpdate(update, book);
+    }
 }
 
 auto TradeEngine::handleJevDecision(const JevDecision& decision) -> void {
-    if (single_order_venue_ && !venue_ready_.load()) {
+    if (UNLIKELY(single_order_venue_ && !venue_ready_.load(std::memory_order_acquire))) {
         recordDecisionDrop("decision_blocked_not_ready", decision);
         return;
     }
-    if (decision.ticker_id_ >= latest_evaluation_ids_.size() ||
-            decision.evaluation_id_ == 0 ||
-            decision.evaluation_id_ !=
-                    latest_evaluation_ids_.at(decision.ticker_id_)) {
+    if (UNLIKELY(decision.ticker_id_ >= latest_evaluation_ids_.size() ||
+                 decision.evaluation_id_ == 0 ||
+                 decision.evaluation_id_ !=
+                         latest_evaluation_ids_[decision.ticker_id_].load(std::memory_order_acquire))) {
         if (log_handle_) {
             log_handle_->logFixed(Common::LogLevel::WARN,
                                   [&](auto& out) {
@@ -233,27 +282,29 @@ auto TradeEngine::handleJevDecision(const JevDecision& decision) -> void {
         return;
     }
 
-    if (!feature_engines_.at(decision.ticker_id_).features().valid_) {
+    if (UNLIKELY(!feature_engines_[decision.ticker_id_].features().valid_)) {
         recordDecisionDrop("decision_blocked_no_features", decision);
         return;
     }
 
     if (single_order_venue_) {
-        for (const auto side : {Common::Side::BUY, Common::Side::SELL}) {
-            const auto state = order_manager_.getOrder(decision.ticker_id_, side).order_state_;
-            if (state != OMOrderState::INVALID && state != OMOrderState::DEAD) {
-                recordDecisionDrop("decision_blocked_order_working", decision);
-                return;
-            }
+        const auto buy_state =
+                order_manager_.getOrder(decision.ticker_id_, Common::Side::BUY).order_state_;
+        const auto sell_state =
+                order_manager_.getOrder(decision.ticker_id_, Common::Side::SELL).order_state_;
+        if (UNLIKELY((buy_state != OMOrderState::INVALID && buy_state != OMOrderState::DEAD) ||
+                     (sell_state != OMOrderState::INVALID && sell_state != OMOrderState::DEAD))) {
+            recordDecisionDrop("decision_blocked_order_working", decision);
+            return;
         }
-        if (decision.intent_ == JevIntent::OPEN &&
-            position_keeper_.getPositionInfo(decision.ticker_id_).position_ != 0) {
+        if (UNLIKELY(decision.intent_ == JevIntent::OPEN &&
+                     position_keeper_.getPositionInfo(decision.ticker_id_).position_ != 0)) {
             recordDecisionDrop("decision_blocked_position_open", decision);
             return;
         }
     }
 
-    const auto& book = *ticker_order_books_.at(decision.ticker_id_);
+    const auto& book = *ticker_order_books_[decision.ticker_id_];
     const auto* bbo = book.getBBO();
     if (decision.intent_ == JevIntent::OPEN) {
         const auto side = decision.bias_ == JevBias::LONG ? Common::Side::BUY
@@ -265,11 +316,13 @@ auto TradeEngine::handleJevDecision(const JevDecision& decision) -> void {
             const bool outstanding = opposite.order_state_ != OMOrderState::INVALID &&
                                      opposite.order_state_ != OMOrderState::DEAD &&
                                      opposite.offset_ == Common::OrderOffset::OPEN;
-            if ((position > 0 && side == Common::Side::SELL) ||
-                (position < 0 && side == Common::Side::BUY) || outstanding) {
+            if (UNLIKELY((position > 0 && side == Common::Side::SELL) ||
+                         (position < 0 && side == Common::Side::BUY) || outstanding)) {
                 if (log_handle_) log_handle_->log(Common::LogLevel::WARN, "event=opposite_open_blocked");
                 recordDecisionDrop("decision_blocked_opposite_open", decision);
-                onJevDecision(decision);
+                if (UNLIKELY(static_cast<bool>(onJevDecision))) {
+                    onJevDecision(decision);
+                }
                 return;
             }
         }
@@ -279,7 +332,7 @@ auto TradeEngine::handleJevDecision(const JevDecision& decision) -> void {
         // LIMIT behavior until that execution policy is agreed; Jev still owns intent.
         const auto price = side == Common::Side::BUY ? bbo->ask_price_
                                                                                                     : bbo->bid_price_;
-        if (price != Common::Price_INVALID) {
+        if (LIKELY(price != Common::Price_INVALID)) {
             order_manager_.moveOpenOrder(decision.ticker_id_, price, side,
                                                                       decision_order_quantity_);
         }
@@ -290,13 +343,15 @@ auto TradeEngine::handleJevDecision(const JevDecision& decision) -> void {
                                                                                                 : Common::Side::BUY;
             const auto price = side == Common::Side::BUY ? bbo->ask_price_
                                                                                                         : bbo->bid_price_;
-            if (price != Common::Price_INVALID) {
+            if (LIKELY(price != Common::Price_INVALID)) {
                 order_manager_.moveCloseOrder(decision.ticker_id_, price, side,
                                                                             decision_order_quantity_);
             }
         }
     }
-    onJevDecision(decision);
+    if (UNLIKELY(static_cast<bool>(onJevDecision))) {
+        onJevDecision(decision);
+    }
 }
 
 auto TradeEngine::registerEvaluation(Common::TickerId ticker_id,
@@ -304,7 +359,7 @@ auto TradeEngine::registerEvaluation(Common::TickerId ticker_id,
     if (ticker_id >= latest_evaluation_ids_.size() || evaluation_id == 0) {
         throw std::invalid_argument("Invalid Jev evaluation registration");
     }
-    latest_evaluation_ids_.at(ticker_id) = evaluation_id;
+    latest_evaluation_ids_[ticker_id].store(evaluation_id, std::memory_order_release);
 }
 
 auto TradeEngine::attachJevEvaluationQueue(
@@ -315,27 +370,62 @@ auto TradeEngine::attachJevEvaluationQueue(
         throw std::invalid_argument("Invalid Jev evaluation queue configuration");
     }
     outgoing_jev_evaluations_ = evaluations;
-    jev_evaluation_interval_ = interval;
+    jev_evaluation_interval_ns_ = static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(interval).count());
     jev_ticker_id_ = ticker_id;
-    next_jev_evaluation_at_ = std::chrono::steady_clock::now();
+    next_jev_evaluation_at_ns_ = Common::nowSteadyNs();
+}
+
+auto TradeEngine::readVenueSnapshot(AccountState& account,
+                                    double& multiplier) const noexcept -> void {
+    for (;;) {
+        const auto seq1 = venue_seq_.load(std::memory_order_acquire);
+        if (UNLIKELY((seq1 & 1U) != 0U)) {
+#if defined(__x86_64__) || defined(_M_X64)
+            _mm_pause();
+#endif
+            continue;
+        }
+        account.available_margin_ = venue_available_margin_.load(std::memory_order_relaxed);
+        account.used_margin_ = venue_used_margin_.load(std::memory_order_relaxed);
+        account.equity_ = venue_equity_.load(std::memory_order_relaxed);
+        multiplier = venue_multiplier_.load(std::memory_order_relaxed);
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if (LIKELY(venue_seq_.load(std::memory_order_relaxed) == seq1)) {
+            return;
+        }
+    }
 }
 
 auto TradeEngine::scheduleJevEvaluation() -> bool {
-    if (single_order_venue_ && !venue_ready_.load()) return false;
+    if (single_order_venue_ && !venue_ready_.load(std::memory_order_acquire)) {
+        return false;
+    }
     if (outgoing_jev_evaluations_ == nullptr ||
-            !feature_engines_.at(jev_ticker_id_).features().valid_ ||
-            std::chrono::steady_clock::now() < next_jev_evaluation_at_) {
+            !feature_engines_[jev_ticker_id_].features().valid_) {
         return false;
     }
 
-    const auto evaluation_id = next_evaluation_id_++;
-    auto state = buildJevEvaluationState(jev_ticker_id_, evaluation_id);
+    // Use Common::nowSteadyNs() for both cadence throttling and Measurement
+    // admission checks so TradeEngine and Measurement share one clock domain.
+    std::uint64_t now_ns = 0;
+    const bool check_interval = jev_evaluation_interval_ns_ > 0;
+    if (check_interval) {
+        now_ns = Common::nowSteadyNs();
+        if (now_ns < next_jev_evaluation_at_ns_) {
+            return false;
+        }
+    } else if (UNLIKELY(measurement_ != nullptr)) {
+        now_ns = Common::nowSteadyNs();
+    }
+
     auto* slot = outgoing_jev_evaluations_->tryGetNextToWriteTo();
-    if (slot == nullptr) {
+    if (UNLIKELY(slot == nullptr)) {
         std::terminate();
     }
-    registerEvaluation(jev_ticker_id_, evaluation_id);
-    *slot = state;
+    const auto evaluation_id = next_evaluation_id_++;
+    buildJevEvaluationStateInto(*slot, jev_ticker_id_, evaluation_id, now_ns);
+    latest_evaluation_ids_[jev_ticker_id_].store(evaluation_id, std::memory_order_release);
     outgoing_jev_evaluations_->updateWriteIndex();
     if (log_handle_) {
         log_handle_->logFixed(Common::LogLevel::INFO,
@@ -348,39 +438,46 @@ auto TradeEngine::scheduleJevEvaluation() -> bool {
                                           .append(jev_ticker_id_);
                               });
     }
-    next_jev_evaluation_at_ = std::chrono::steady_clock::now() +
-                                                          jev_evaluation_interval_;
+    if (check_interval) {
+        next_jev_evaluation_at_ns_ = now_ns + jev_evaluation_interval_ns_;
+    }
     return true;
 }
 
-auto TradeEngine::buildJevEvaluationState(
-        Common::TickerId ticker_id, std::uint64_t evaluation_id) const
-        -> JevEvaluationState {
-    if (ticker_id >= ticker_order_books_.size() || evaluation_id == 0) {
-        throw std::invalid_argument("Invalid Jev evaluation state request");
-    }
-
-    JevEvaluationState state;
-    double pnl_factor = 1.0;
-    state.account_ = account_state_;
-    if (single_order_venue_) {
-        std::scoped_lock lock(venue_mutex_);
-        state.price_scale_ = 100000000.0;
-        state.pnl_before_fees_ = true;
-        state.account_ = venue_account_;
-        pnl_factor = venue_multiplier_ / state.price_scale_;
-    }
-    state.evaluation_id_ = evaluation_id;
-    if (measurement_ && measurement_->isWithinAdmissionWindow(Common::nowSteadyNs())) {
-        state.trace_ = latest_traces_[ticker_id];
-        state.trace_.evaluation_id = evaluation_id;
-    }
-    state.ticker_id_ = ticker_id;
-    state.depth_snapshot_ = *ticker_order_books_.at(ticker_id)->getDepthSnapshot();
-    state.market_features_ = feature_engines_.at(ticker_id).features();
-    if (!state.market_features_.valid_) {
+auto TradeEngine::buildJevEvaluationStateInto(
+        JevEvaluationState& state, Common::TickerId ticker_id,
+        std::uint64_t evaluation_id, std::uint64_t now_ns) const -> void {
+    const auto& features = feature_engines_[ticker_id].features();
+    if (UNLIKELY(!features.valid_)) {
         throw std::logic_error("Cannot build Jev evaluation state without valid market features");
     }
+
+    double pnl_factor = 1.0;
+    if (single_order_venue_) {
+        double multiplier = 1.0;
+        readVenueSnapshot(state.account_, multiplier);
+        state.price_scale_ = 100000000.0;
+        state.pnl_before_fees_ = true;
+        pnl_factor = multiplier / 100000000.0;
+    } else {
+        state.price_scale_ = 1.0;
+        state.pnl_before_fees_ = false;
+        state.account_ = account_state_;
+    }
+    state.evaluation_id_ = evaluation_id;
+    state.ticker_id_ = ticker_id;
+    if (UNLIKELY(measurement_ != nullptr)) {
+        if (measurement_->isWithinAdmissionWindow(now_ns)) {
+            state.trace_ = latest_traces_[ticker_id];
+            state.trace_.evaluation_id = evaluation_id;
+        } else {
+            state.trace_ = {};
+        }
+    } else if (UNLIKELY(state.trace_.source_id != 0 || state.trace_.evaluation_id != 0)) {
+        state.trace_ = {};
+    }
+    state.depth_snapshot_ = *ticker_order_books_[ticker_id]->getDepthSnapshot();
+    state.market_features_ = features;
 
     const auto& position = position_keeper_.getPositionInfo(ticker_id);
     state.position_.net_position_ = position.position_;
@@ -390,38 +487,62 @@ auto TradeEngine::buildJevEvaluationState(
     state.position_.realized_pnl_ = position.realized_pnl_ * pnl_factor;
     state.position_.unrealized_pnl_ = position.unrealized_pnl_ * pnl_factor;
 
-    const auto& bid_order =
-            order_manager_.getOrder(ticker_id, Common::Side::BUY);
-    const auto& ask_order =
-            order_manager_.getOrder(ticker_id, Common::Side::SELL);
-    const auto toWorkingOrder = [](const OMOrder& order) {
-        return WorkingOrderState{order.order_id_, order.side_, order.price_,
-                                                          order.qty_, order.order_type_, order.offset_,
-                                                          order.order_state_};
+    const auto& bid_order = order_manager_.getOrder(ticker_id, Common::Side::BUY);
+    const auto& ask_order = order_manager_.getOrder(ticker_id, Common::Side::SELL);
+    const auto fillWorkingOrder = [](WorkingOrderState& dst, const OMOrder& order) noexcept {
+        dst.order_id_ = order.order_id_;
+        dst.price_ = order.price_;
+        dst.qty_ = order.qty_;
+        dst.side_ = order.side_;
+        dst.order_type_ = order.order_type_;
+        dst.offset_ = order.offset_;
+        dst.state_ = order.order_state_;
     };
-    state.working_orders_ = {toWorkingOrder(bid_order),
-                                                      toWorkingOrder(ask_order)};
+    fillWorkingOrder(state.working_orders_[0], bid_order);
+    fillWorkingOrder(state.working_orders_[1], ask_order);
     const auto& limits = risk_manager_.limits();
-    state.risk_ = RiskState{limits.max_order_size_, limits.max_position_,
-                                                    limits.max_loss_};
+    state.risk_.max_order_size_ = limits.max_order_size_;
+    state.risk_.max_position_ = limits.max_position_;
+    state.risk_.max_loss_ = limits.max_loss_;
+}
+
+auto TradeEngine::buildJevEvaluationState(
+        Common::TickerId ticker_id, std::uint64_t evaluation_id) const
+        -> JevEvaluationState {
+    if (ticker_id >= ticker_order_books_.size() || evaluation_id == 0) {
+        throw std::invalid_argument("Invalid Jev evaluation state request");
+    }
+    JevEvaluationState state;
+    const auto now_ns = UNLIKELY(measurement_ != nullptr) ? Common::nowSteadyNs() : 0;
+    buildJevEvaluationStateInto(state, ticker_id, evaluation_id, now_ns);
     return state;
 }
 
-auto TradeEngine::sendClientRequest(const Exchange::ClientRequest& request)
-        -> void {
-    auto* slot = outgoing_requests_->tryGetNextToWriteTo();
-    if (slot == nullptr) {
-        std::terminate();
-    }
-    *slot = request;
-    slot->trace_ = {};
-    if (measurement_) {
-        const auto now = Common::nowSteadyNs();
-        if (request.type_ == Exchange::ClientRequestType::NEW && decision_trace_.source_id && measurement_->isWithinCollectionWindow(now))
+auto TradeEngine::finalizeOutgoingRequest(Exchange::ClientRequest* slot) -> void {
+    if (UNLIKELY(measurement_ != nullptr)) {
+        // Copy decision_trace_ before capturing t[4] so the 80-byte trace copy
+        // does not inflate the measured engine->gateway handoff (t[5] - t[4]).
+        if (slot->type_ == Exchange::ClientRequestType::NEW && decision_trace_.source_id != 0) {
             slot->trace_ = decision_trace_;
-        if (slot->trace_.source_id || (request.type_ == Exchange::ClientRequestType::CANCEL && measurement_->isWithinAdmissionWindow(now)))
-            slot->trace_.t[4] = Common::nowSteadyNs();
+            const auto now = Common::nowSteadyNs();
+            if (LIKELY(measurement_->isWithinCollectionWindow(now))) {
+                slot->trace_.t[4] = now;
+            } else {
+                slot->trace_ = {};
+            }
+        } else {
+            slot->trace_ = {};
+            if (slot->type_ == Exchange::ClientRequestType::CANCEL) {
+                const auto now = Common::nowSteadyNs();
+                if (measurement_->isWithinAdmissionWindow(now)) {
+                    slot->trace_.t[4] = now;
+                }
+            }
+        }
+    } else if (UNLIKELY(slot->trace_.source_id != 0 || slot->trace_.t[4] != 0)) {
+        slot->trace_ = {};
     }
+    const auto ticker_id = slot->ticker_id_;
     outgoing_requests_->updateWriteIndex();
     if (log_handle_) {
         log_handle_->logFixed(Common::LogLevel::INFO,
@@ -429,9 +550,52 @@ auto TradeEngine::sendClientRequest(const Exchange::ClientRequest& request)
                                   out.append("event=client_request_enqueued client_id=")
                                           .append(client_id_)
                                           .append(" ticker_id=")
-                                          .append(request.ticker_id_);
+                                          .append(ticker_id);
                               });
     }
+}
+
+auto TradeEngine::sendClientRequest(const Exchange::ClientRequest& request)
+        -> void {
+    auto* slot = outgoing_requests_->tryGetNextToWriteTo();
+    if (UNLIKELY(slot == nullptr)) {
+        std::terminate();
+    }
+    slot->order_id_ = request.order_id_;
+    slot->price_ = request.price_;
+    slot->client_id_ = request.client_id_;
+    slot->ticker_id_ = request.ticker_id_;
+    slot->qty_ = request.qty_;
+    slot->type_ = request.type_;
+    slot->side_ = request.side_;
+    slot->order_type_ = request.order_type_;
+    slot->offset_ = request.offset_;
+    finalizeOutgoingRequest(slot);
+}
+
+auto TradeEngine::sendOrderRequest(Exchange::ClientRequestType type,
+                                   Common::ClientId client_id,
+                                   Common::TickerId ticker_id,
+                                   Common::OrderId order_id,
+                                   Common::Side side,
+                                   Common::Price price,
+                                   Common::Qty qty,
+                                   Common::OrderType order_type,
+                                   Common::OrderOffset offset) -> void {
+    auto* slot = outgoing_requests_->tryGetNextToWriteTo();
+    if (UNLIKELY(slot == nullptr)) {
+        std::terminate();
+    }
+    slot->order_id_ = order_id;
+    slot->price_ = price;
+    slot->client_id_ = client_id;
+    slot->ticker_id_ = ticker_id;
+    slot->qty_ = qty;
+    slot->type_ = type;
+    slot->side_ = side;
+    slot->order_type_ = order_type;
+    slot->offset_ = offset;
+    finalizeOutgoingRequest(slot);
 }
 
 }  // namespace Trading

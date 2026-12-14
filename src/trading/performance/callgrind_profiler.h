@@ -1,8 +1,9 @@
 #pragma once
 
-#include <cstdint>
 #include <atomic>
+#include <cstdint>
 
+#include "common/macros.h"
 #include "common/time_utils.h"
 
 namespace Trading {
@@ -17,11 +18,16 @@ public:
 
     class Scope final {
     public:
-        explicit Scope(bool enabled) noexcept;
-        ~Scope();
+        explicit Scope(bool enabled) noexcept : enabled_(enabled) {
+            if (UNLIKELY(enabled_)) toggleCollect();
+        }
+        ~Scope() {
+            if (UNLIKELY(enabled_)) toggleCollect();
+        }
         Scope(const Scope&) = delete;
         Scope& operator=(const Scope&) = delete;
     private:
+        [[gnu::noinline]] static void toggleCollect() noexcept;
         bool enabled_;
     };
 

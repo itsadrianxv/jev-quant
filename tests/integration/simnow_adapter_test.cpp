@@ -1087,6 +1087,7 @@ struct PriceCase {
 constexpr PriceCase kPriceCases[] = {
         {"MaxDouble", std::numeric_limits<double>::max()},
         {"QuietNan", std::numeric_limits<double>::quiet_NaN()},
+        {"TinyPositiveUnderflow", 1e-12},
 };
 
 class CtpPriceConversion : public ::testing::TestWithParam<PriceCase> {};
