@@ -1,4 +1,5 @@
 #include "trading/venue/simex/simex_venue_adapter.h"
+#include "common/flat_level_book.h"
 #include "transport/protocol.h"
 
 #include <arpa/inet.h>
@@ -114,6 +115,26 @@ struct SimexVenueAdapter::Impl {
     std::array<LevelAggregate, Common::DEPTH_SNAPSHOT_LEVELS> bid_levels{};
     std::array<LevelAggregate, Common::DEPTH_SNAPSHOT_LEVELS> ask_levels{};
     std::size_t bid_level_count = 0, ask_level_count = 0;
+
+    // Incremental per-side aggregated level books keep publishBook() O(1) on
+    // every UDP update instead of scanning the entire order map. Falls back to
+    // the full scan only if a synthetic book exceeds 4096 distinct prices.
+    Common::FlatLevelSide<Common::Price, std::uint64_t, 4096, true> bid_side_levels;
+    Common::FlatLevelSide<Common::Price, std::uint64_t, 4096, false> ask_side_levels;
+    bool incremental_levels_overflowed = false;
+
+    void addAggregatedLevel(Venue::Side s, Common::Price price, std::uint64_t qty) noexcept {
+        if (incremental_levels_overflowed) return;
+        const bool ok = s == Venue::Side::BUY ? bid_side_levels.addQty(price, qty)
+                                              : ask_side_levels.addQty(price, qty);
+        if (!ok) incremental_levels_overflowed = true;
+    }
+
+    void subAggregatedLevel(Venue::Side s, Common::Price price, std::uint64_t qty) noexcept {
+        if (incremental_levels_overflowed) return;
+        if (s == Venue::Side::BUY) bid_side_levels.subQty(price, qty);
+        else ask_side_levels.subQty(price, qty);
+    }
 
     // Accumulate one resting order into the sorted per-side top levels. Bids
     // keep the highest prices (descending), asks the lowest (ascending). When
@@ -337,21 +358,26 @@ struct SimexVenueAdapter::Impl {
             if ((update.type != Venue::MarketUpdateType::ADD && update.type != Venue::MarketUpdateType::MODIFY) ||
                 !validQty(update.qty) || !book.emplace(update.market_order_id, update).second)
                 throw std::runtime_error("Invalid simex snapshot order");
+            addAggregatedLevel(update.side, update.price_ticks, update.qty);
         } else {
             const auto found = book.find(update.market_order_id);
             switch (update.type) {
                 case Venue::MarketUpdateType::ADD:
                     if (!validQty(update.qty) || !book.emplace(update.market_order_id, update).second)
                         throw std::runtime_error("Invalid simex ADD");
+                    addAggregatedLevel(update.side, update.price_ticks, update.qty);
                     break;
                 case Venue::MarketUpdateType::MODIFY:
                     if (found == book.end() || !validQty(update.leaves_qty))
                         throw std::runtime_error("Invalid simex MODIFY");
+                    subAggregatedLevel(found->second.side, found->second.price_ticks, found->second.qty);
                     found->second = update;
                     found->second.qty = update.leaves_qty;
+                    addAggregatedLevel(found->second.side, found->second.price_ticks, found->second.qty);
                     break;
                 case Venue::MarketUpdateType::CANCEL:
                     if (found == book.end()) throw std::runtime_error("Invalid simex CANCEL");
+                    subAggregatedLevel(found->second.side, found->second.price_ticks, found->second.qty);
                     book.erase(found);
                     break;
                 case Venue::MarketUpdateType::TRADE:
@@ -367,12 +393,27 @@ struct SimexVenueAdapter::Impl {
     void publishBook() {
         bid_level_count = 0;
         ask_level_count = 0;
-        for (const auto& [id, order] : book) {
-            (void)id;
-            if (order.side == Venue::Side::BUY)
-                aggregate(bid_levels, bid_level_count, true, order.price_ticks, order.qty);
-            else
-                aggregate(ask_levels, ask_level_count, false, order.price_ticks, order.qty);
+        if (!incremental_levels_overflowed) {
+            bid_side_levels.forEachBest(
+                    Common::DEPTH_SNAPSHOT_LEVELS,
+                    [&](std::size_t idx, Common::Price price, std::uint64_t qty) {
+                        bid_levels[idx] = {price, qty};
+                        bid_level_count = idx + 1;
+                    });
+            ask_side_levels.forEachBest(
+                    Common::DEPTH_SNAPSHOT_LEVELS,
+                    [&](std::size_t idx, Common::Price price, std::uint64_t qty) {
+                        ask_levels[idx] = {price, qty};
+                        ask_level_count = idx + 1;
+                    });
+        } else {
+            for (const auto& [id, order] : book) {
+                (void)id;
+                if (order.side == Venue::Side::BUY)
+                    aggregate(bid_levels, bid_level_count, true, order.price_ticks, order.qty);
+                else
+                    aggregate(ask_levels, ask_level_count, false, order.price_ticks, order.qty);
+            }
         }
         Exchange::MarketUpdate update;
         update.type_ = Exchange::MarketUpdateType::DEPTH_SNAPSHOT;

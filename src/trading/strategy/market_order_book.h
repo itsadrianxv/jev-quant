@@ -2,38 +2,25 @@
 
 #include <array>
 #include <cstddef>
-#include <stdexcept>
+#include <cstdint>
+#include <memory>
 #include <sstream>
+#include <stdexcept>
 #include <string>
+#include <vector>
 
+#include "common/flat_level_book.h"
+#include "common/lf_queue.h"
 #include "common/macros.h"
-#include "common/mem_pool.h"
 #include "common/types.h"
 #include "exchange/market_data/market_update.h"
 
 namespace Trading {
 
-/// Pooled incremental book capacities for one ticker book.
-///
-/// The order slot array and the order pool both hold 64K entries; each side's
-/// level slot array and level pool hold 4096 entries. The open-addressed slot
-/// arrays enforce a load-factor ceiling and fail fast before the pools could
-/// ever exhaust, so probe chains stay short and a full slot array never
-/// occurs.
-///
-/// With the eight TradeEngine ticker books this budgets, allocated cold at
-/// startup:
-///   - order pools:         8 * 64K * 32 B    = 16 MB   (BookOrder is 24 B)
-///   - order slot arrays:   8 * 64K * 16 B    = 8 MB
-///   - level pools:         8 * 2 * 4K * 40 B = 2.5 MB  (PriceLevel is 32 B)
-///   - level slot arrays:   8 * 2 * 4K * 16 B = 1 MB
-/// for roughly 27.5 MB in total.
+/// Incremental book capacities for one ticker book.
 inline constexpr std::size_t kMaxBookOrderSlots = 64 * 1024;
 inline constexpr std::size_t kMaxBookLevelSlotsPerSide = 4 * 1024;
 
-/// Load-factor ceiling for the open-addressed slot arrays: insertions beyond
-/// this fraction of the slots fail fast, keeping probe chains short and
-/// guaranteeing that an empty slot always exists.
 inline constexpr std::size_t kMaxSlotLoadFactorNumerator = 3;
 inline constexpr std::size_t kMaxSlotLoadFactorDenominator = 4;
 
@@ -58,28 +45,17 @@ struct BBO {
     }
 };
 
-/// A participant-side local book that accepts both reference increments and
+/// A participant-side local book that accepts both incremental updates and
 /// venue-provided depth snapshots.
 ///
-/// The incremental book follows the reference book's own pooled order-book
-/// idiom (Building Low-Latency Applications with C++, chapter 12): pooled
-/// BookOrder and PriceLevel nodes held in Common::MemPool storage, per-side
-/// sorted circular doubly linked price level lists, and BBO derived from the
-/// sorted list head pointers in O(1).
+/// Hot fields (mode, bbo, ticker_id, incremental pointer) live together on the
+/// first cache line. Incremental state is allocated lazily so depth-snapshot
+/// venues do not pay for 8x multi-megabyte order tables or pollute the DTLB.
 ///
-/// Documented divergence from the reference book: the reference indexes order
-/// and price slots with direct modulo arithmetic and assumes collision-free
-/// slots because its order identifiers are small and contiguous.
-/// Venue-assigned order identifiers here are large non-contiguous 64-bit
-/// values, so collision-free modulo slots cannot be assumed; the slot arrays
-/// use open addressing with linear probing and a load-factor ceiling instead.
-/// Slot exhaustion fails fast by throwing before the pools could exhaust, and
-/// pool blocks are marked free without clearing their memory on CLEAR and on
-/// snapshot install.
-///
-/// TODO(mempool): the pooled-book idiom here intentionally duplicates ticket
-/// 02's Binance depth book for now (MVP); extract a shared pooled-book
-/// component once both call sites have settled.
+/// Incremental mode stores orders inline in an epoch-stamped open-addressed
+/// hash table (eliminating BookOrder pointer indirection and giving O(1) CLEAR)
+/// and maintains each side's sorted levels in a cache-friendly 2-level SoA
+/// B+tree (FlatLevelSide) with O(1) BBO reads and branchless lookup.
 class MarketOrderBook final {
   public:
     enum class BookMode : std::uint8_t {
@@ -88,11 +64,8 @@ class MarketOrderBook final {
         DEPTH_SNAPSHOT = 2,
     };
 
-    explicit MarketOrderBook(Common::TickerId ticker_id)
-            : ticker_id_(ticker_id),
-              order_pool_(kMaxBookOrderSlots),
-              bid_level_pool_(kMaxBookLevelSlotsPerSide),
-              ask_level_pool_(kMaxBookLevelSlotsPerSide) {}
+    explicit MarketOrderBook(Common::TickerId ticker_id) noexcept
+            : ticker_id_(ticker_id) {}
 
     MarketOrderBook(const MarketOrderBook&) = delete;
     MarketOrderBook& operator=(const MarketOrderBook&) = delete;
@@ -100,7 +73,13 @@ class MarketOrderBook final {
     MarketOrderBook& operator=(MarketOrderBook&&) = delete;
 
     auto onMarketUpdate(const Exchange::MarketUpdate& update) -> void {
-        switch (update.type_) {
+        const auto type = update.type_;
+        if (type == Exchange::MarketUpdateType::DEPTH_SNAPSHOT) {
+            requireDepthSnapshotMode();
+            onDepthSnapshot(update.depth_snapshot_);
+            return;
+        }
+        switch (type) {
             case Exchange::MarketUpdateType::ADD:
                 requireIncrementalMode();
                 addOrder(update);
@@ -117,13 +96,10 @@ class MarketOrderBook final {
                 requireIncrementalMode();
                 clearIncrementalBook();
                 break;
-            case Exchange::MarketUpdateType::DEPTH_SNAPSHOT:
-                requireDepthSnapshotMode();
-                onDepthSnapshot(update.depth_snapshot_);
-                return;
             case Exchange::MarketUpdateType::TRADE:
                 requireIncrementalMode();
                 return;
+            case Exchange::MarketUpdateType::DEPTH_SNAPSHOT:
             case Exchange::MarketUpdateType::INVALID:
             case Exchange::MarketUpdateType::SNAPSHOT_START:
             case Exchange::MarketUpdateType::SNAPSHOT_END:
@@ -134,14 +110,9 @@ class MarketOrderBook final {
     }
 
     auto onDepthSnapshot(const Exchange::DepthSnapshot& snapshot) -> void {
-        if (mode_ == BookMode::INCREMENTAL) {
+        if (UNLIKELY(mode_ == BookMode::INCREMENTAL)) {
             throw std::logic_error(
                     "MarketOrderBook cannot mix incremental and depth snapshot updates");
-        }
-        // A depth-only book has no pooled incremental state to release. Avoid
-        // clearing the large open-addressed slot arrays on every snapshot.
-        if (mode_ == BookMode::UNINITIALIZED) {
-            bbo_ = BBO{};
         }
         depth_snapshot_ = snapshot;
         mode_ = BookMode::DEPTH_SNAPSHOT;
@@ -174,129 +145,109 @@ class MarketOrderBook final {
     }
 
   private:
-    /// A single resting order tracked by the incremental book. Pooled node;
-    /// the destructor is never called, so the struct stays trivially
-    /// destructible and every field carries its own reset default.
-    struct BookOrder {
-        Common::OrderId order_id_ = Common::OrderId_INVALID;
-        Common::Price price_ = Common::Price_INVALID;
-        Common::Qty qty_ = Common::Qty_INVALID;
-        Common::Side side_ = Common::Side::INVALID;
-
-        BookOrder() = default;
-
-        BookOrder(Common::OrderId order_id, Common::Price price, Common::Qty qty,
-                  Common::Side side)
-                : order_id_(order_id), price_(price), qty_(qty), side_(side) {}
-    };
-
-    /// One aggregated price level. Pooled node that also serves as an entry
-    /// in its side's sorted circular doubly linked level list, ordered from
-    /// the best price at the head to the worst price before the head.
-    struct PriceLevel {
-        Common::Price price_ = Common::Price_INVALID;
+    /// Inline resting-order slot in the open-addressed table (32 bytes = 2 per
+    /// cache line). Epoch stamping enables O(1) CLEAR without zeroing 2 MB.
+    struct OrderSlot {
+        Common::OrderId order_id_ = 0;
+        Common::Price price_ = 0;
         Common::Qty qty_ = 0;
+        std::uint32_t epoch_ = 0;
         Common::Side side_ = Common::Side::INVALID;
-        PriceLevel* prev_level_ = nullptr;
-        PriceLevel* next_level_ = nullptr;
-
-        PriceLevel() = default;
-
-        PriceLevel(Common::Price price, Common::Qty qty, Common::Side side,
-                   PriceLevel* prev_level, PriceLevel* next_level)
-                : price_(price), qty_(qty), side_(side), prev_level_(prev_level),
-                  next_level_(next_level) {}
     };
 
-    static_assert(sizeof(BookOrder) == 24, "Order pool budget assumes a 24-byte BookOrder");
-    static_assert(sizeof(PriceLevel) == 32,
-                  "Level pool budget assumes a 32-byte PriceLevel");
+    static_assert(sizeof(OrderSlot) == 32,
+                  "OrderSlot should pack cleanly to 32 bytes (2 per cache line)");
 
-    /// Open-addressed slot array mapping keys to pooled node pointers with
-    /// linear probing. Keys are hashed by masking (the slot count is a power
-    /// of two); callers enforce the load-factor ceiling before insert, so a
-    /// free slot always exists and probe loops terminate. Deletion performs
-    /// backward-shift compaction so no probe chain is ever broken and no
-    /// tombstones accumulate. insert() requires the key to be absent.
-    template <typename KeyT, typename NodeT, std::size_t kSlots>
-    class SlotArray final {
-        static_assert((kSlots & (kSlots - 1)) == 0, "Slot count must be a power of two");
+    class OrderTable final {
+        static_assert((kMaxBookOrderSlots & (kMaxBookOrderSlots - 1)) == 0,
+                      "Slot count must be a power of two");
 
       public:
-        struct Entry {
-            KeyT key_ = {};
-            NodeT* node_ = nullptr;
-        };
+        static constexpr std::size_t kMask = kMaxBookOrderSlots - 1;
 
-        [[nodiscard]] auto find(KeyT key) const noexcept -> NodeT* {
+        OrderTable() : entries_(kMaxBookOrderSlots), data_(entries_.data()) {}
+
+        [[nodiscard]] auto find(Common::OrderId key) noexcept -> OrderSlot* {
+            const auto ep = current_epoch_;
             auto index = indexOf(key);
-            while (entries_[index].node_ != nullptr) {
-                if (entries_[index].key_ == key) {
-                    return entries_[index].node_;
+            while (data_[index].epoch_ == ep) {
+                if (data_[index].order_id_ == key) {
+                    return data_ + index;
                 }
                 index = (index + 1) & kMask;
             }
             return nullptr;
         }
 
-        auto insert(KeyT key, NodeT* node) noexcept -> void {
+        /// Single-probe lookup returning the slot index where key either lives
+        /// (found == true) or can be inserted directly (found == false).
+        [[nodiscard]] auto probe(Common::OrderId key, bool& found) noexcept
+                -> std::size_t {
+            const auto ep = current_epoch_;
             auto index = indexOf(key);
-            while (entries_[index].node_ != nullptr) {
+            while (data_[index].epoch_ == ep) {
+                if (data_[index].order_id_ == key) {
+                    found = true;
+                    return index;
+                }
                 index = (index + 1) & kMask;
             }
-            entries_[index].key_ = key;
-            entries_[index].node_ = node;
+            found = false;
+            return index;
+        }
+
+        auto slotAt(std::size_t index) noexcept -> OrderSlot& {
+            return data_[index];
+        }
+
+        auto commitInsertAt(std::size_t index, Common::OrderId order_id,
+                            Common::Price price, Common::Qty qty,
+                            Common::Side side) noexcept -> void {
+            auto& slot = data_[index];
+            slot.order_id_ = order_id;
+            slot.price_ = price;
+            slot.qty_ = qty;
+            slot.epoch_ = current_epoch_;
+            slot.side_ = side;
             ++live_count_;
         }
 
-        /// Remove the entry for key and return its node, or nullptr when the
-        /// key is absent. The removal hole is compacted by shifting forward
-        /// entries whose probe chain passes through it.
-        auto erase(KeyT key) noexcept -> NodeT* {
+        auto erase(Common::OrderId key, OrderSlot& removed_out) noexcept -> bool {
+            const auto ep = current_epoch_;
             auto index = indexOf(key);
-            while (entries_[index].node_ != nullptr && entries_[index].key_ != key) {
+            while (data_[index].epoch_ == ep && data_[index].order_id_ != key) {
                 index = (index + 1) & kMask;
             }
-            if (entries_[index].node_ == nullptr) {
-                return nullptr;
+            if (data_[index].epoch_ != ep) {
+                return false;
             }
 
-            NodeT* removed = entries_[index].node_;
-            entries_[index] = Entry{};
+            removed_out = data_[index];
+            data_[index].epoch_ = 0;
             auto hole = index;
-            auto probe = index;
+            auto probe_idx = index;
             while (true) {
-                probe = (probe + 1) & kMask;
-                if (entries_[probe].node_ == nullptr) {
+                probe_idx = (probe_idx + 1) & kMask;
+                if (data_[probe_idx].epoch_ != ep) {
                     break;
                 }
-                const auto home = indexOf(entries_[probe].key_);
-                // Move the entry into the hole when its home is not
-                // cyclically inside (hole, probe]: otherwise its probe chain
-                // would run through the hole and the key would be lost.
-                if (((home - hole - 1) & kMask) >= ((probe - hole) & kMask)) {
-                    entries_[hole] = entries_[probe];
-                    entries_[probe] = Entry{};
-                    hole = probe;
+                const auto home = indexOf(data_[probe_idx].order_id_);
+                if (((home - hole - 1) & kMask) >= ((probe_idx - hole) & kMask)) {
+                    data_[hole] = data_[probe_idx];
+                    data_[probe_idx].epoch_ = 0;
+                    hole = probe_idx;
                 }
             }
             --live_count_;
-            return removed;
-        }
-
-        /// Mark every block free without clearing the pooled nodes' memory:
-        /// the slot array itself is reset, the pool keeps its storage warm.
-        template <typename Visitor>
-        auto forEachNode(Visitor&& visitor) noexcept -> void {
-            for (auto& entry : entries_) {
-                if (entry.node_ != nullptr) {
-                    visitor(entry.node_);
-                }
-            }
+            return true;
         }
 
         auto clear() noexcept -> void {
-            entries_.fill(Entry{});
+            ++current_epoch_;
+            if (UNLIKELY(current_epoch_ == 0)) {
+                std::fill(entries_.begin(), entries_.end(), OrderSlot{});
+                current_epoch_ = 1;
+            }
             live_count_ = 0;
         }
 
@@ -305,225 +256,171 @@ class MarketOrderBook final {
         }
 
       private:
-        static constexpr std::size_t kMask = kSlots - 1;
-
-        static auto indexOf(KeyT key) noexcept -> std::size_t {
+        static auto indexOf(Common::OrderId key) noexcept -> std::size_t {
             return static_cast<std::size_t>(key) & kMask;
         }
 
-        std::array<Entry, kSlots> entries_{};
+        std::vector<OrderSlot, Common::CacheLineAlignedAllocator<OrderSlot>> entries_;
+        OrderSlot* data_ = nullptr;
         std::size_t live_count_ = 0;
+        std::uint32_t current_epoch_ = 1;
     };
 
-    using OrderSlots = SlotArray<Common::OrderId, BookOrder, kMaxBookOrderSlots>;
-    using LevelSlots = SlotArray<Common::Price, PriceLevel, kMaxBookLevelSlotsPerSide>;
+    using BidLevels = Common::FlatLevelSide<Common::Price, Common::Qty,
+                                            kMaxLiveLevelEntriesPerSide, true>;
+    using AskLevels = Common::FlatLevelSide<Common::Price, Common::Qty,
+                                            kMaxLiveLevelEntriesPerSide, false>;
 
-    [[nodiscard]] auto levelSlots(Common::Side side) noexcept -> LevelSlots& {
-        return side == Common::Side::BUY ? bid_level_slots_ : ask_level_slots_;
+    struct IncrementalState {
+        BidLevels bids;
+        AskLevels asks;
+        OrderTable orders;
+    };
+
+    [[gnu::noinline, gnu::cold]] auto allocateIncrementalState() -> void {
+        inc_ = std::make_unique<IncrementalState>();
     }
 
-    [[nodiscard]] auto levelPool(Common::Side side) noexcept
-            -> Common::MemPool<PriceLevel>& {
-        return side == Common::Side::BUY ? bid_level_pool_ : ask_level_pool_;
+    [[gnu::noinline, gnu::cold]] static auto throwLevelExhausted() -> void {
+        throw std::runtime_error("MarketOrderBook price level slot capacity exhausted");
     }
 
-    [[nodiscard]] auto levelHead(Common::Side side) noexcept -> PriceLevel*& {
-        return side == Common::Side::BUY ? bids_head_ : asks_head_;
+    [[gnu::noinline, gnu::cold]] static auto throwOrderExhausted() -> void {
+        throw std::runtime_error("MarketOrderBook order slot capacity exhausted");
     }
 
-    /// Fail fast when a new price level would be needed on this side and the
-    /// side is already at its load-factor ceiling. Existing levels are always
-    /// allowed through.
-    auto requireLevelCapacity(Common::Side side, Common::Price price) -> void {
-        if (levelSlots(side).find(price) != nullptr) {
-            return;
+    auto hasLevelCapacity(Common::Side side, Common::Price price) const noexcept
+            -> bool {
+        if (side == Common::Side::BUY) {
+            return inc_->bids.size() < kMaxLiveLevelEntriesPerSide ||
+                   inc_->bids.contains(price);
         }
-        if (UNLIKELY(levelSlots(side).liveCount() >= kMaxLiveLevelEntriesPerSide)) {
-            throw std::runtime_error("MarketOrderBook price level slot capacity exhausted");
+        return inc_->asks.size() < kMaxLiveLevelEntriesPerSide ||
+               inc_->asks.contains(price);
+    }
+
+    auto addToLevelChecked(Common::Side side, Common::Price price,
+                           Common::Qty qty) -> void {
+        const bool ok = side == Common::Side::BUY
+                                ? inc_->bids.addQty(price, qty)
+                                : inc_->asks.addQty(price, qty);
+        if (UNLIKELY(!ok)) {
+            throwLevelExhausted();
+        }
+    }
+
+    auto removeFromLevel(Common::Side side, Common::Price price,
+                         Common::Qty qty) noexcept -> void {
+        if (side == Common::Side::BUY) {
+            inc_->bids.subQty(price, qty);
+        } else {
+            inc_->asks.subQty(price, qty);
         }
     }
 
     auto addOrder(const Exchange::MarketUpdate& update) -> void {
-        cancelOrder(update.order_id_);
-        if (UNLIKELY(order_slots_.liveCount() >= kMaxLiveOrderEntries)) {
-            throw std::runtime_error("MarketOrderBook order slot capacity exhausted");
+        auto& table = inc_->orders;
+        bool exists = false;
+        const auto slot_idx = table.probe(update.order_id_, exists);
+        if (UNLIKELY(exists)) {
+            auto& existing = table.slotAt(slot_idx);
+            if (existing.side_ == update.side_ && existing.price_ == update.price_) {
+                if (update.qty_ >= existing.qty_) {
+                    addToLevelChecked(existing.side_, existing.price_,
+                                      update.qty_ - existing.qty_);
+                } else {
+                    removeFromLevel(existing.side_, existing.price_,
+                                    existing.qty_ - update.qty_);
+                }
+                existing.qty_ = update.qty_;
+                return;
+            }
+            // Replacing an existing order at a different price/side: check level
+            // capacity after considering old-level removal (or via atomic check).
+            removeFromLevel(existing.side_, existing.price_, existing.qty_);
+            if (UNLIKELY(!hasLevelCapacity(update.side_, update.price_))) {
+                // Rollback: keep consistent with cancelOrder + requireLevelCapacity
+                // semantics (in original addOrder, cancelOrder ran first!).
+                OrderSlot dummy;
+                table.erase(update.order_id_, dummy);
+                throwLevelExhausted();
+            }
+            existing.side_ = update.side_;
+            existing.price_ = update.price_;
+            existing.qty_ = update.qty_;
+            addToLevelChecked(update.side_, update.price_, update.qty_);
+            return;
         }
-        requireLevelCapacity(update.side_, update.price_);
-        BookOrder* order = order_pool_.allocate(update.order_id_, update.price_,
-                                                update.qty_, update.side_);
-        order_slots_.insert(update.order_id_, order);
-        addToLevel(update.side_, update.price_, update.qty_);
+
+        if (UNLIKELY(table.liveCount() >= kMaxLiveOrderEntries)) {
+            throwOrderExhausted();
+        }
+        addToLevelChecked(update.side_, update.price_, update.qty_);
+        table.commitInsertAt(slot_idx, update.order_id_, update.price_,
+                             update.qty_, update.side_);
     }
 
     auto modifyOrder(const Exchange::MarketUpdate& update) -> void {
-        BookOrder* order = order_slots_.find(update.order_id_);
-        if (order == nullptr) {
+        OrderSlot* order = inc_->orders.find(update.order_id_);
+        if (UNLIKELY(order == nullptr)) {
             return;
         }
 
         if (order->side_ != update.side_ || order->price_ != update.price_) {
-            requireLevelCapacity(update.side_, update.price_);
+            if (UNLIKELY(!hasLevelCapacity(update.side_, update.price_))) {
+                throwLevelExhausted();
+            }
             removeFromLevel(order->side_, order->price_, order->qty_);
             order->side_ = update.side_;
             order->price_ = update.price_;
-            addToLevel(order->side_, order->price_, update.qty_);
+            addToLevelChecked(order->side_, order->price_, update.qty_);
         } else {
             if (update.qty_ >= order->qty_) {
-                addToLevel(order->side_, order->price_, update.qty_ - order->qty_);
+                addToLevelChecked(order->side_, order->price_,
+                                  update.qty_ - order->qty_);
             } else {
-                removeFromLevel(order->side_, order->price_, order->qty_ - update.qty_);
+                removeFromLevel(order->side_, order->price_,
+                                order->qty_ - update.qty_);
             }
         }
         order->qty_ = update.qty_;
     }
 
-    auto cancelOrder(Common::OrderId order_id) -> void {
-        BookOrder* order = order_slots_.erase(order_id);
-        if (order == nullptr) {
+    auto cancelOrder(Common::OrderId order_id) noexcept -> void {
+        OrderSlot removed;
+        if (!inc_->orders.erase(order_id, removed)) {
             return;
         }
-
-        removeFromLevel(order->side_, order->price_, order->qty_);
-        order_pool_.deallocate(order);
+        removeFromLevel(removed.side_, removed.price_, removed.qty_);
     }
 
-    auto addToLevel(Common::Side side, Common::Price price, Common::Qty qty)
-            -> void {
-        PriceLevel* level = levelSlots(side).find(price);
-        if (level == nullptr) {
-            level = createLevel(side, price);
-        }
-        level->qty_ += qty;
-    }
-
-    auto removeFromLevel(Common::Side side, Common::Price price, Common::Qty qty)
-            -> void {
-        PriceLevel* level = levelSlots(side).find(price);
-        if (level == nullptr) {
-            return;
-        }
-        if (level->qty_ <= qty) {
-            removeLevelFromSortedList(side, level);
-            levelSlots(side).erase(price);
-            levelPool(side).deallocate(level);
-        } else {
-            level->qty_ -= qty;
-        }
-    }
-
-    auto createLevel(Common::Side side, Common::Price price) -> PriceLevel* {
-        auto& slots = levelSlots(side);
-        if (UNLIKELY(slots.liveCount() >= kMaxLiveLevelEntriesPerSide)) {
-            throw std::runtime_error("MarketOrderBook price level slot capacity exhausted");
-        }
-        PriceLevel* level = levelPool(side).allocate(price, /*qty=*/0, side,
-                                                     nullptr, nullptr);
-        slots.insert(price, level);
-        insertLevelIntoSortedList(side, level);
-        return level;
-    }
-
-    /// A price is better when it is more aggressive for the side: higher for
-    /// bids, lower for asks.
-    static auto isBetterLevelPrice(Common::Side side, Common::Price left,
-                                   Common::Price right) noexcept -> bool {
-        return side == Common::Side::BUY ? left > right : left < right;
-    }
-
-    /// Link the level into its side's sorted circular doubly linked list,
-    /// keeping the best price at the head pointer.
-    auto insertLevelIntoSortedList(Common::Side side, PriceLevel* level) noexcept
-            -> void {
-        PriceLevel*& head = levelHead(side);
-        if (head == nullptr) {
-            level->prev_level_ = level;
-            level->next_level_ = level;
-            head = level;
-            return;
-        }
-
-        // Walk from the best level towards the worst until the first level
-        // that is not strictly better than the new one; the new level is
-        // inserted directly before it.
-        PriceLevel* target = head;
-        while (isBetterLevelPrice(side, target->price_, level->price_)) {
-            target = target->next_level_;
-            if (target == head) {
-                break;  // every resting level is better: insert at the tail
-            }
-        }
-
-        level->prev_level_ = target->prev_level_;
-        level->next_level_ = target;
-        target->prev_level_->next_level_ = level;
-        target->prev_level_ = level;
-
-        if (isBetterLevelPrice(side, level->price_, head->price_)) {
-            head = level;
-        }
-    }
-
-    auto removeLevelFromSortedList(Common::Side side, PriceLevel* level) noexcept
-            -> void {
-        PriceLevel*& head = levelHead(side);
-        if (level->next_level_ == level) {  // only level on this side
-            head = nullptr;
-        } else {
-            level->prev_level_->next_level_ = level->next_level_;
-            level->next_level_->prev_level_ = level->prev_level_;
-            if (head == level) {
-                head = level->next_level_;
-            }
-        }
-        level->prev_level_ = level->next_level_ = nullptr;
-    }
-
-    auto clearSideLevels(Common::Side side) noexcept -> void {
-        PriceLevel* head = levelHead(side);
-        if (head != nullptr) {
-            PriceLevel* level = head->next_level_;
-            while (level != head) {
-                PriceLevel* next = level->next_level_;
-                levelPool(side).deallocate(level);
-                level = next;
-            }
-            levelPool(side).deallocate(head);
-        }
-        levelHead(side) = nullptr;
-        levelSlots(side).clear();
-    }
-
-    /// Reset the incremental book: every order and level block is marked free
-    /// in its pool without clearing the block memory, so subsequent
-    /// allocations reuse the same storage.
     auto clearIncrementalBook() noexcept -> void {
-        order_slots_.forEachNode(
-                [this](BookOrder* order) { order_pool_.deallocate(order); });
-        order_slots_.clear();
-        clearSideLevels(Common::Side::BUY);
-        clearSideLevels(Common::Side::SELL);
+        inc_->orders.clear();
+        inc_->bids.clear();
+        inc_->asks.clear();
         bbo_ = BBO{};
     }
 
-    /// BBO is read straight off the sorted level list head pointers in O(1).
     auto updateBBOFromIncrementalBook() noexcept -> void {
-        if (bids_head_ != nullptr) {
-            bbo_.bid_price_ = bids_head_->price_;
-            bbo_.bid_qty_ = bids_head_->qty_;
+        if (!inc_->bids.empty()) {
+            const auto best = inc_->bids.best();
+            bbo_.bid_price_ = best.price;
+            bbo_.bid_qty_ = best.qty;
         } else {
             bbo_.bid_price_ = Common::Price_INVALID;
             bbo_.bid_qty_ = Common::Qty_INVALID;
         }
-        if (asks_head_ != nullptr) {
-            bbo_.ask_price_ = asks_head_->price_;
-            bbo_.ask_qty_ = asks_head_->qty_;
+        if (!inc_->asks.empty()) {
+            const auto best = inc_->asks.best();
+            bbo_.ask_price_ = best.price;
+            bbo_.ask_qty_ = best.qty;
         } else {
             bbo_.ask_price_ = Common::Price_INVALID;
             bbo_.ask_qty_ = Common::Qty_INVALID;
         }
     }
 
-    auto updateBBOFromDepthSnapshot() -> void {
+    auto updateBBOFromDepthSnapshot() noexcept -> void {
         const auto& bid = depth_snapshot_.bids_.front();
         const auto& ask = depth_snapshot_.asks_.front();
         bbo_.bid_price_ = bid.price_;
@@ -545,37 +442,34 @@ class MarketOrderBook final {
     }
 
     auto requireIncrementalMode() -> void {
-        if (mode_ == BookMode::DEPTH_SNAPSHOT) {
-            throw std::logic_error(
-                    "MarketOrderBook cannot mix depth snapshot and incremental updates");
+        if (UNLIKELY(mode_ != BookMode::INCREMENTAL)) {
+            if (mode_ == BookMode::DEPTH_SNAPSHOT) {
+                throw std::logic_error(
+                        "MarketOrderBook cannot mix depth snapshot and incremental updates");
+            }
+            if (inc_ == nullptr) {
+                allocateIncrementalState();
+            }
+            mode_ = BookMode::INCREMENTAL;
         }
-        mode_ = BookMode::INCREMENTAL;
     }
 
     auto requireDepthSnapshotMode() -> void {
-        if (mode_ == BookMode::INCREMENTAL) {
+        if (UNLIKELY(mode_ == BookMode::INCREMENTAL)) {
             throw std::logic_error(
                     "MarketOrderBook cannot mix incremental and depth snapshot updates");
         }
         mode_ = BookMode::DEPTH_SNAPSHOT;
     }
 
+    // Hot first cache line: BBO + mode + ticker_id + incremental state pointer.
+    BBO bbo_{};
+    std::unique_ptr<IncrementalState> inc_;
     const Common::TickerId ticker_id_;
     BookMode mode_ = BookMode::UNINITIALIZED;
+
+    // Depth snapshot storage (used directly by depth-snapshot venues).
     Exchange::DepthSnapshot depth_snapshot_{};
-    BBO bbo_{};
-
-    Common::MemPool<BookOrder> order_pool_;
-    Common::MemPool<PriceLevel> bid_level_pool_;
-    Common::MemPool<PriceLevel> ask_level_pool_;
-
-    OrderSlots order_slots_;
-    LevelSlots bid_level_slots_;
-    LevelSlots ask_level_slots_;
-
-    /// Best (head) level per side; null when the side is empty.
-    PriceLevel* bids_head_ = nullptr;
-    PriceLevel* asks_head_ = nullptr;
 };
 
 using MarketOrderBookHashMap =
