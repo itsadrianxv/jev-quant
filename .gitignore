@@ -16,3 +16,8 @@ logs
 /config.simnow.local.json
 .sync
 __pycache__/
+ctp_sdk/
+third_party/ctp*/
+data/
+.env.*
+!.env.example

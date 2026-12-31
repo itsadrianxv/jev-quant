@@ -54,18 +54,63 @@ target_include_directories(jev_trading_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/
 target_compile_options(jev_trading_core PRIVATE -Wall -Wextra -Wpedantic)
 
 option(JEV_ENABLE_SIMEX "Build the localhost simex venue adapter" ON)
-option(JEV_ENABLE_SIMNOW "Build the Linux x64 SimNow CTP adapter" ON)
+option(JEV_ENABLE_SIMNOW "Build the Linux x64 SimNow CTP adapter (requires a local CTP SDK)" OFF)
+set(CTP_SDK_DIR "" CACHE PATH "Path to a locally installed SFIT CTP C++ SDK (headers and Linux x64 .so libraries)")
+set(CTP_TRADER_API_DIR "" CACHE PATH "Alias for CTP_SDK_DIR pointing to a local SFIT CTP C++ SDK")
 if(JEV_ENABLE_SIMNOW)
     if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux" OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8 OR
        NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
         message(FATAL_ERROR "SimNow requires Linux x64; disable JEV_ENABLE_SIMNOW on other platforms")
     endif()
-    set(CTP_SDK "${CMAKE_CURRENT_SOURCE_DIR}/docs/simnow/sdk")
+    set(_jev_ctp_sdk_root "${CTP_SDK_DIR}")
+    if(NOT _jev_ctp_sdk_root AND CTP_TRADER_API_DIR)
+        set(_jev_ctp_sdk_root "${CTP_TRADER_API_DIR}")
+    endif()
+    if(NOT _jev_ctp_sdk_root AND DEFINED ENV{CTP_SDK_DIR} AND NOT "$ENV{CTP_SDK_DIR}" STREQUAL "")
+        set(_jev_ctp_sdk_root "$ENV{CTP_SDK_DIR}")
+    endif()
+    if(NOT _jev_ctp_sdk_root AND DEFINED ENV{CTP_TRADER_API_DIR} AND NOT "$ENV{CTP_TRADER_API_DIR}" STREQUAL "")
+        set(_jev_ctp_sdk_root "$ENV{CTP_TRADER_API_DIR}")
+    endif()
+    if(NOT _jev_ctp_sdk_root)
+        message(FATAL_ERROR
+            "JEV_ENABLE_SIMNOW=ON requires a local SFIT CTP SDK (not bundled in this repository). "
+            "Pass -DCTP_SDK_DIR=/path/to/ctp-sdk (or set CTP_SDK_DIR / CTP_TRADER_API_DIR). "
+            "See docs/simnow/adapter-operations.md for setup.")
+    endif()
+
+    find_path(JEV_CTP_INCLUDE_DIR
+        NAMES ThostFtdcTraderApi.h
+        PATHS
+            "${_jev_ctp_sdk_root}/headers"
+            "${_jev_ctp_sdk_root}/include"
+            "${_jev_ctp_sdk_root}"
+        NO_DEFAULT_PATH)
+    find_file(JEV_CTP_TRADER_LIB
+        NAMES thosttraderapi_se.so libthosttraderapi_se.so
+        PATHS
+            "${_jev_ctp_sdk_root}/lib/linux64"
+            "${_jev_ctp_sdk_root}/lib"
+            "${_jev_ctp_sdk_root}"
+        NO_DEFAULT_PATH)
+    find_file(JEV_CTP_MD_LIB
+        NAMES thostmduserapi_se.so libthostmduserapi_se.so
+        PATHS
+            "${_jev_ctp_sdk_root}/lib/linux64"
+            "${_jev_ctp_sdk_root}/lib"
+            "${_jev_ctp_sdk_root}"
+        NO_DEFAULT_PATH)
+    if(NOT JEV_CTP_INCLUDE_DIR OR NOT JEV_CTP_TRADER_LIB OR NOT JEV_CTP_MD_LIB)
+        message(FATAL_ERROR
+            "Incomplete CTP SDK under '${_jev_ctp_sdk_root}'. Expected ThostFtdcTraderApi.h, "
+            "thosttraderapi_se.so, and thostmduserapi_se.so under headers/ (or include/) and lib/linux64/ (or lib/).")
+    endif()
+
     foreach(component IN ITEMS trader md)
         add_library(ctp_${component} SHARED IMPORTED)
     endforeach()
-    set_target_properties(ctp_trader PROPERTIES IMPORTED_LOCATION "${CTP_SDK}/lib/linux64/thosttraderapi_se.so")
-    set_target_properties(ctp_md PROPERTIES IMPORTED_LOCATION "${CTP_SDK}/lib/linux64/thostmduserapi_se.so")
+    set_target_properties(ctp_trader PROPERTIES IMPORTED_LOCATION "${JEV_CTP_TRADER_LIB}")
+    set_target_properties(ctp_md PROPERTIES IMPORTED_LOCATION "${JEV_CTP_MD_LIB}")
     target_sources(jev_trading_core PRIVATE
         src/trading/venue/simnow/simnow_venue_adapter.cpp
         src/trading/venue/simnow/ctp_transport.cpp
@@ -74,7 +119,7 @@ if(JEV_ENABLE_SIMNOW)
         src/trading/venue/simnow/simnow_control.cpp
         src/trading/venue/simnow/simnow_market_data.cpp
         src/trading/venue/simnow/simnow_execution.cpp)
-    target_include_directories(jev_trading_core SYSTEM PUBLIC "${CTP_SDK}/headers")
+    target_include_directories(jev_trading_core SYSTEM PUBLIC "${JEV_CTP_INCLUDE_DIR}")
     target_link_libraries(jev_trading_core PUBLIC ctp_trader ctp_md)
     target_compile_definitions(jev_trading_core PUBLIC JEV_ENABLE_SIMNOW=1)
 endif()

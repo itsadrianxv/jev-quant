@@ -17,7 +17,7 @@ See performance-benchmark.md for source association, interval meaning, successfu
 
 ## Prepare before the trading session
 
-Use Linux x64/WSL, the bundled CTP SDK, libcurl/OpenSSL and the normal build dependencies. Install Valgrind including its headers before configuring. A build without those headers supports native capture and rejects Callgrind mode. Use an exclusive empty SimNow account and an eligible current SHFE contract; keep the existing one-contract risk constraints. Use the existing real Jev provider configuration and credentials. No scripted provider or forced trade trigger is added.
+Use Linux x64/WSL, a locally supplied CTP SDK (`-DJEV_ENABLE_SIMNOW=ON -DCTP_SDK_DIR=/path/to/ctp_sdk`), libcurl/OpenSSL and the normal build dependencies. Install Valgrind including its headers before configuring. A build without those headers supports native capture and rejects Callgrind mode. Use an exclusive empty SimNow account and an eligible current SHFE contract; keep the existing one-contract risk constraints. Use the existing real Jev provider configuration and credentials. No scripted provider or forced trade trigger is added.
 
 Build with symbols for attribution:
 

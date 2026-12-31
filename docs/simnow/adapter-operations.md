@@ -1,8 +1,24 @@
 # Running the SimNow adapter
 
-Build on Linux x64 with `JEV_ENABLE_SIMNOW=ON`, the default. Set it to `OFF`
-when the vendored CTP runtime is not wanted. Both CI presets compile and test
-the adapter without making network connections.
+The SimNow CTP adapter is disabled by default (`JEV_ENABLE_SIMNOW=OFF`) because
+this repository does not bundle proprietary SFIT CTP headers or shared libraries.
+To build the adapter on Linux x64, download the official CTP 6.7.11 C++ SDK from
+<https://www.simnow.com.cn> into a local gitignored directory (for example
+`./ctp_sdk`, with `headers/ThostFtdc*.h` and `lib/linux64/thost*api_se.so`, or
+`include/` and `lib/`), then pass `-DJEV_ENABLE_SIMNOW=ON` together with
+`-DCTP_SDK_DIR=/path/to/ctp_sdk` (or export `CTP_SDK_DIR` / `CTP_TRADER_API_DIR`):
+
+```sh
+cmake -S . -B build/Release -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DJEV_ENABLE_SIMEX=OFF \
+  -DJEV_ENABLE_SIMNOW=ON \
+  -DCTP_SDK_DIR=/path/to/ctp_sdk
+cmake --build build/Release --parallel
+ctest --test-dir build/Release --output-on-failure
+```
+
+Offline adapter tests compile and run without making network connections.
 
 Copy `config.simnow.json` to a local configuration and replace the instrument
 placeholder with a currently tradable SHFE futures contract. The default

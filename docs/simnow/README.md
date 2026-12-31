@@ -32,37 +32,35 @@ book, so partial fills occur only in specific instruments.
 
 | Path | What it is |
 |------|------------|
-| `pdf/CTP客户端开发指南.pdf` | Official CTP client development guide (authentication flow, API usage) |
-| `pdf/综合交易平台API技术开发指南.pdf` | Official API technical development guide |
-| `pdf/综合交易平台API开发常见问题列表.pdf` | Official FAQ (common pitfalls, flow control, reconnects) |
-| `pdf/综合交易平台交易API特别说明.pdf` | Official trading-API special notes (order/quote semantics) |
-| `pdf/CTP期权保证金手续费算法说明.pdf` | Official option margin and fee algorithm notes |
-| `pdf/期货交易数据交换协议.pdf` | FTD futures trading data exchange protocol (wire-level background) |
-| `sdk/headers/ThostFtdcTraderApi.h` | Trading API interface (requests and callbacks), CTP 6.7.11 |
-| `sdk/headers/ThostFtdcMdApi.h` | Market-data API interface, CTP 6.7.11 |
-| `sdk/headers/ThostFtdcUserApiStruct.h` | All request/response struct definitions |
-| `sdk/headers/ThostFtdcUserApiDataType.h` | All enum and field type definitions |
-| `sdk/error.dtd`, `sdk/error.xml` | Venue error code table (lookup `ErrorID` -> message) |
-| `sdk/xml/ctp-6.7.11.xml` | Machine-readable data definition for the full API surface |
-| `sdk/lib/linux64/*.so` | Linux x64 runtime libraries (`thosttraderapi_se`, `thostmduserapi_se`) |
-| `sdk/v6.7.11_traderapi升级说明.txt` | Official 6.7.11 upgrade notes |
-| `ctpapi-downloads-and-docs.md` | Markdown capture of the openctp CTPAPI page (SDK index, doc links, SimNow fronts) |
-| `openctp-sim-environment.md` | Markdown capture of the openctp simulation environment page (7x24 TTS alternative to SimNow) |
+| `adapter-design.md` | SimNow venue adapter architecture and concurrency boundaries |
+| `adapter-operations.md` | BYO CTP SDK build instructions, credentials setup, and smoke checks |
+| `ctpapi-downloads-and-docs.md` | Notes on official CTPAPI SDK versions and upstream download links |
+| `openctp-sim-environment.md` | Notes on the openctp 7x24 TTS simulation alternative |
 
-Each markdown file carries a `<!-- Source: ... Fetched: ... -->` provenance
-header, matching the convention in `docs/um-futures-testnet/`.
+## Bring your own CTP SDK (not bundled)
 
-## What was deliberately not vendored
+This repository does not redistribute proprietary SFIT CTP headers, shared
+libraries (`.so`/`.dll`/`.lib`), XML schema files, or official PDF manuals.
+Download CTP 6.7.11 (or another compatible `se` release) from
+<https://www.simnow.com.cn> (or a community mirror such as
+<http://www.openctp.cn/CTPAPI.html>) and unpack it into a local gitignored
+directory such as `./ctp_sdk`:
 
-- Windows `thosttraderapi_se.dll/.lib` and `thostmduserapi_se.dll/.lib`
-  (32-bit and 64-bit) and the two 看穿式 (client information collection)
-  compliance PDFs: download the full official zip
-  <http://www.openctp.cn/download/CTPAPI/CTP/ctp_6.7.11.zip> when a Windows
-  build is needed. The `se` (看穿式, see-through) variant is mandatory for
-  production; SimNow accepts the same SDK.
-- Older SDK versions (6.3.15 through 6.7.10) are listed on
-  <http://www.openctp.cn/CTPAPI.html> if a broker's production counter runs
-  an older CTP version.
+```text
+ctp_sdk/
+├── headers/
+│   ├── ThostFtdcMdApi.h
+│   ├── ThostFtdcTraderApi.h
+│   ├── ThostFtdcUserApiDataType.h
+│   └── ThostFtdcUserApiStruct.h
+└── lib/linux64/
+    ├── thostmduserapi_se.so
+    └── thosttraderapi_se.so
+```
+
+Then configure with `-DJEV_ENABLE_SIMNOW=ON -DCTP_SDK_DIR=/path/to/ctp_sdk`
+(or export `CTP_SDK_DIR` / `CTP_TRADER_API_DIR`). The `se` (看穿式) variant is
+required for production counters, and SimNow accepts the same SDK.
 
 ## Reference implementations
 

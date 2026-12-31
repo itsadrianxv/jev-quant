@@ -15,8 +15,8 @@ headers as browsable HTML.
 Available from <http://www.openctp.cn/download/CTPAPI/CTP/>:
 
 6.3.15, 6.3.19_P1, 6.5.1, 6.6.1_P1, 6.6.7, 6.6.9, 6.7.0, 6.7.1, 6.7.2,
-6.7.7, 6.7.8, 6.7.9, 6.7.9_P1, 6.7.10, **6.7.11** (vendored in this repo,
-see `sdk/`).
+6.7.7, 6.7.8, 6.7.9, 6.7.9_P1, 6.7.10, **6.7.11** (tested with the SimNow
+adapter via BYO `-DCTP_SDK_DIR`).
 
 Each version ships as a zip containing per-platform subdirectories
 (Windows 32/64 dll+lib, Linux x64 `.so`) with the four headers shared across
@@ -31,7 +31,7 @@ platforms:
 - `ThostFtdcUserApiDataType.h` — all enums and fixed-width field typedefs
 
 A machine-readable definition of the whole surface is published per version
-as `ctp-<version>.xml` (vendored as `sdk/xml/ctp-6.7.11.xml`), useful for
+as `ctp-<version>.xml` alongside upstream SDK releases, useful for
 generating bindings or lookup tables.
 
 ## Official PDF documentation

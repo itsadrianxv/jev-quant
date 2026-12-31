@@ -10,8 +10,7 @@ configured SimNow account and successful live test results.
 
 `SimNowVenueAdapter` implements the existing `VenueAdapter` interface.
 Keep the CTP market-data and trading API instances, SPI handlers, session state,
-order identifiers, and query scheduling private to this module. Build against
-the vendored CTP 6.7.11 Linux x64 libraries through an optional CMake target.
+order identifiers, and query scheduling private to this module. Build against a locally supplied CTP 6.7.11 Linux x64 SDK (`-DJEV_ENABLE_SIMNOW=ON -DCTP_SDK_DIR=/path/to/ctp_sdk`) through an optional CMake target.
 Use configuration for the fronts and instrument, and local environment-backed
 credentials. Do not select CTP assessment mode merely because SimNow is a
 simulation environment. Give each API instance its own flow directory.
@@ -80,8 +79,7 @@ rejections, cancellation races, disconnect gating, price conversion, and
 contract-multiplier PnL. Tests use an internal SDK seam so these cases do not
 depend on the availability or matching behavior of SimNow.
 
-Run the required WSL Debug and Release cold builds and ctest suites. Live
-acceptance uses official SimNow with the vendored official CTP libraries;
+Run the required WSL Debug and Release cold builds and ctest suites. Live acceptance uses official SimNow with locally provided official CTP libraries;
 openctp TTS is not a substitute for that acceptance.
 
 First validate market data and a deterministic one-contract open/close and
